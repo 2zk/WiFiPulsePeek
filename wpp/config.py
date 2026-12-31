@@ -16,7 +16,7 @@ from wpp.radio.regulatory import expected_country
 DEFAULT_PATH = Path("/etc/wifipulsepeek/config.toml")
 DWELL_RANGE_MS = (100, 60_000)
 RETENTION_RANGE_DAYS = (1, 3650)
-WIDTHS_MHZ = (20, 80)  # 5/6GHz の受信幅。80 は TXE 向け（T2U では振り分けられない）
+WIDTHS_MHZ = (20, 80)  # 5/6GHz の受信幅。80 は TXE70UH/A 向け（振り分けられない NIC もある）
 
 _USB_PATH = re.compile(r"\d+-\d+(?:\.\d+)*")
 _LISTEN = re.compile(r"(?:\[(?P<v6>[^\]]+)\]|(?P<v4>[^:\[\]]+)):(?P<port>\d{1,5})")

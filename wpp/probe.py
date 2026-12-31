@@ -382,7 +382,7 @@ def run_probe(
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
     selector = parser.add_mutually_exclusive_group(required=True)
-    selector.add_argument("--driver", help="観測 NIC の driver 名（例: rtw88_8821au）")
+    selector.add_argument("--driver", help="観測 NIC の driver 名（例: rtw89_8852cu）")
     selector.add_argument("--usb-path", help="観測 NIC の USB path（例: 1-2）")
     parser.add_argument("--expected-country", type=_country, default="JP", help="期待する規制ドメイン（既定: JP）")
     parser.add_argument("--dwell-ms", type=_dwell, default=2000, help="1チャンネルあたりの受信時間（既定: 2000）")

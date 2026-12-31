@@ -79,11 +79,11 @@
 
 - 対象は、信号強度の付いたすべてのフレーム（FCS 不良とヘッダ不正を含む）。アンテナが複数あれば最大の値を使う。
 - FCS 不良の分を分けて残すのは、FCS 不良を「強いのに壊れた」（衝突、干渉）と「弱くて壊れた」（届く範囲の端）に分けて見るため。FCS が正常などの分は、全体から引いて求める。
-- TXE で FCS 不良のフレームに信号強度が付くのは、改修版の rtw89 だけ。改修版では `rssi_*` に FCS 不良のフレームが入るので、FCS 不良の多いチャンネルでは `rssi_mean` が標準のドライバより低く出る（開発時の実測では 2.4GHz で約 2 dB）。
+- TXE70UH/A で FCS 不良のフレームに信号強度が付くのは、改修版の rtw89 だけ。改修版では `rssi_*` に FCS 不良のフレームが入るので、FCS 不良の多いチャンネルでは `rssi_mean` が標準のドライバより低く出る（開発時の実測では 2.4GHz で約 2 dB）。
 - DB のマイグレーション 3 より前の行の `rssi_bad_*` は 0。
 - 読み出し: 平均 = `rssi_sum` / `rssi_count`。パーセンタイルはヒストグラムから近似する。
 - `rssi_min` と `rssi_max` は、`rssi_count` が 0 なら NULL。
-- availability: 信号強度のあるフレームがあれば `supported`。解析できたフレームはあるのに信号強度がひとつもなければ `unsupported`（`no_signal_field`）。ただし、それが FCS 不良のフレームだけなら `unavailable`（`bad_fcs_only`。標準のドライバの TXE は FCS 不良のフレームに信号強度を付けない）。フレームがなければ `unavailable`（`no_frames`、または `undecodable`）。
+- availability: 信号強度のあるフレームがあれば `supported`。解析できたフレームはあるのに信号強度がひとつもなければ `unsupported`（`no_signal_field`）。ただし、それが FCS 不良のフレームだけなら `unavailable`（`bad_fcs_only`。標準の rtw89 は FCS 不良のフレームに信号強度を付けない）。フレームがなければ `unavailable`（`no_frames`、または `undecodable`）。
 
 ### rx_quality（SNR と EVM）
 
@@ -94,7 +94,7 @@
 | `snr_bad_hist`（列は `snr_bad_b00`〜`snr_bad_b09`）、`snr_bad_count`、`snr_bad_sum` | そのうち FCS 不良のフレームの分（内数）。bin は `snr_hist` と同じ |
 | `evm_count`、`evm_sum` | EVM の付いたフレームの数と、EVM の最小（0.25 dB 単位の整数）の合計 |
 
-- SNR と EVM は、改修版の rtw89 が radiotap の vendor namespace の TLV で渡す値（形式は [drivers/README.md](../drivers/README.md)「radiotap の受信の品質」）。標準のドライバや T2U では付かず、どの列も 0 になる。
+- SNR と EVM は、改修版の rtw89 が radiotap の vendor namespace の TLV で渡す値（形式は [drivers/README.md](../drivers/README.md)「radiotap の受信の品質」）。標準のドライバでは付かず、どの列も 0 になる。
 - 付くのは PPDU 状態と対応したフレームのうち、OFDM 以上（OFDM の legacy、HT、VHT、HE）のもの。2.4GHz の CCK のフレームには付かない。対象は FCS 不良とヘッダ不正を含む。
 - SNR はハードウェアの値（dB、0〜63）。開発時の実測では、−90〜−75 dBm で信号強度 + 91〜92 dB、−40 dBm より強いと 40 dB 前後で頭打ちになる。
 - EVM は dB の大きさ（大きいほど良い）。1 ストリームでは最大の値が意味を持たないので、最小だけを残す。
@@ -131,7 +131,7 @@
 | `survey_ifs_active_us`、`survey_ifs_b0`〜`survey_ifs_b3`、`survey_ifs_total` | 空き時間（IFS）の長さの分布。`monitor_survey` の `ifs_count`（区間ごとの回数）と `ifs_total`（区間によらない総数）を、busy の内訳と同じく dwell の前後で読み、差を取ったもの。`survey_ifs_active_us` は数えた時間（`survey_detail_active_us` と同じ値）。区間の上端は順に 8、32、128、512us で、`survey_ifs_total` は 512us より長いものも含む。`ifs_total` を返さない driver、区間の上端がこれと違うとき、busy の内訳が NULL のときは、6 つとも NULL |
 | `survey_nhm_active_us`、`survey_nhm_b00`〜`survey_nhm_b10` | 空き時間の電波の強さの分布。`monitor_survey` の `nhm_count`（NHM の区間ごとの数）を、busy の内訳と同じく dwell の前後で読み、差を取ったもの。空き時間は、CCA、誤検出、EDCCA、送信のどれでもない時間で、1 つの数が 4us（100ms の窓の単位）。区切りは −106、−103、−100、−97、−94、−91、−88、−85、−81、−75 dBm（`b00` は −106 dBm 未満、`b10` は −75 dBm 以上）。driver の 12 番目の区間（−1 dBm 以上。upstream の回避策の区間で、雑音ではない）は残さない。`survey_nhm_active_us` は測れた時間（空き時間でない時間も含む。`survey_detail_active_us` と同じ値）。`nhm_count` を返さない版の driver、雑音を測っていないとき、分布を読めなかった窓があるとき（`nhm_windows` が `windows` と違う）、区間の数が違うとき、busy の内訳が NULL のときは、12 列とも NULL |
 | `survey_nhm_62_active_us`、`survey_nhm_62_count` | 空き時間に −62 dBm 以上だった数（1 つが 4us。`survey_nhm_b10` の内数）と、それを測れた時間（us）。`monitor_survey` の `nhm_over_62` の dwell の前後の差。2.4GHz だけで、5/6GHz と、この行を返さない版の driver では NULL。測れた時間を `survey_nhm_active_us` と別に持つのは、版の違う driver の observation が同じ 15 分に混ざっても割合がずれないようにするため |
-| `noise_sum`、`noise_count` | noise（dBm）の合計と件数。noise を返さない driver（標準の rtw89、T2U）では 0 と 0。改修版の rtw89 は、NHM のしきい値を −106 dBm から区切り、最後の区間（−1 dBm 以上。upstream の回避策の区間）を除いて計算する。NHM の数がすべて回避策の区間に入った dwell（開発時の実測では、6GHz の一部のチャンネルで約 1%）は noise を返さない |
+| `noise_sum`、`noise_count` | noise（dBm）の合計と件数。noise を返さない driver（標準の rtw89 など）では 0 と 0。改修版の rtw89 は、NHM のしきい値を −106 dBm から区切り、最後の区間（−1 dBm 以上。upstream の回避策の区間）を除いて計算する。NHM の数がすべて回避策の区間に入った dwell（開発時の実測では、6GHz の一部のチャンネルで約 1%）は noise を返さない |
 
 - 読み出し: busy 比 = `survey_busy_ms` / `survey_active_ms`。分母は `dwell_ms` ではなく `survey_active_ms` にする。改修版の rtw89 は 100ms の窓で測るため、active は dwell より 200ms ほど短い。
 - 読み出し: 読めない電波の比（`unreadable_ratio`）= max(`survey_busy_ms` − `survey_rx_ms` − `survey_tx_ms`, 0) / `survey_active_ms`。busy のうち、Wi-Fi として受信していなかった時間の比。
@@ -167,7 +167,7 @@
   - 分布が一山の 5/6GHz では、`noise_mean` より 2〜3 dB 低い。
   - driver は区切りを出力しないので、wpp は driver の表（`rtw89_mon_nhm_th`。2.4GHz は別の表で測るが、この表の区間に直して返す）と同じ値を持つ（`NHM_EDGES_DBM`。ずれは unit test で確かめる）。driver の表を変えるときは、版の違う数が混ざらないように、見分ける方法もあわせて決める。
   - DB のマイグレーション 6 より前の行は NULL。
-- survey に対応しない driver（標準の rtw89、T2U）では、各値が NULL で、availability は `unsupported`（`driver_no_survey`）。
+- survey に対応しない driver（標準の rtw89 など）では、各値が NULL で、availability は `unsupported`（`driver_no_survey`）。
 - 80MHz の幅で受信したときの busy は、主チャンネルごとに値が違うので、主チャンネルの値として扱う。
 - 開発時の実測では、dwell が 500ms のときの active は 400ms、1000ms のときは 800〜900ms だった。
 

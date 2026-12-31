@@ -7,16 +7,13 @@
 | OS | systemd のある Linux。動作を確認しているのは Ubuntu 26.04（amd64）だけ |
 | Python | `/usr/bin/python3` が 3.12 以上。追加のパッケージは要らない |
 | コマンド | `iw`、`ip`（Ubuntu では `sudo apt install iw iproute2`） |
-| 観測 NIC | モニタモードに対応した USB Wi-Fi NIC。確認しているのは下の2つ |
+| 観測 NIC | モニタモードに対応した USB Wi-Fi NIC。確認しているのは TP-Link Archer TXE70UH/A（driver は `rtw89_8852cu`）だけ |
 | 管理経路 | **観測 NIC とは別の**ネットワーク接続（有線 LAN など）。観測 NIC は、観測の間ネットワークにつなげない |
 | 空き容量 | 既定の保持期間で約 2GB |
 
-| 観測 NIC | driver | できること |
-| --- | --- | --- |
-| TP-Link Archer TXE70UH/A | `rtw89_8852cu` | 2.4 / 5 / 6GHz。改修版のドライバを使うと、電波の使用時間（ビジー率）や雑音も測れる |
-| TP-Link Archer T2U Plus | `rtw88_8821au` | 2.4 / 5GHz。設定の `width_mhz` は 20 にする |
+TXE70UH/A では 2.4 / 5 / 6GHz を観測できます。改修版のドライバを使うと、電波の使用時間（ビジー率）や雑音も測れます。
 
-どちらの driver も、確認したカーネル（Ubuntu 26.04 の 7.0）に入っています。TXE70UH/A は、最初は仮想の CD として認識されます。NIC として見えないときは `usb-modeswitch` を入れて、挿し直してください。
+driver は、確認したカーネル（Ubuntu 26.04 の 7.0）に入っています。この NIC は、最初は仮想の CD として認識されます。NIC として見えないときは `usb-modeswitch` を入れて、挿し直してください。
 
 確認しているのは日本の規制ドメイン（`JP`）だけです。
 
@@ -42,11 +39,11 @@ sudo ./install.sh
 
 ```toml
 [radio]
-driver = "rtw89_8852cu"      # Archer T2U Plus なら "rtw88_8821au"
+driver = "rtw89_8852cu"      # 使う NIC の driver
 expected_country = "JP"
 
 [sampling]
-width_mhz = 80               # Archer T2U Plus なら 20
+width_mhz = 80               # TXE70UH/A 以外では、まず 20 にする
 ```
 
 ### 規制ドメインを設定する

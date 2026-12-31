@@ -25,7 +25,7 @@
 | 400 | `invalid_channel` | `channel` が、その帯域のチャンネル番号の並びにない（2.4GHz の 15 など） |
 | 400 | `invalid_metric` | `metric` が下の指標の一覧にない |
 | 400 | `invalid_range` | `from` / `to` が 0 以上の整数でない、または `from` ≥ `to` |
-| 400 | `range_too_long` | 範囲が 3650 日を超える |
+| 400 | `range_too_long` | 範囲が 3650 日を超える、または列を1日ごとにしても点が多すぎる |
 | 404 | `not_found` | そのパスはない |
 | 405 | `method_not_allowed` | GET と HEAD 以外 |
 | 500 | `internal_error` | 想定外の失敗（詳細は返さない） |
@@ -90,10 +90,11 @@ sensor の状態。引数なし。
   "stale_after_ms": 180000,
   "sensor": {
     "state": "running", "driver": "rtw89_8852cu", "started_ms": 1795990000000, "heartbeat_ms": 1795999990000,
-    "cycle": 120, "cycle_planned_ms": 44500, "cycle_actual_ms": 48800, "cycle_ratio": 1.097,
-    "last_event_code": "generation_started", "last_event_ms": 1795990000000
+    "cycle": 120, "cycle_planned_ms": 35000, "cycle_actual_ms": 45000, "cycle_ratio": 1.286,
+    "last_event_code": "generation_started", "last_event_ms": 1795990000000,
+    "driver_module": {"srcversion": "…", "taint": "OE", "modified": true}
   },
-  "schema_version": 4
+  "schema_version": 7
 }
 ```
 

@@ -3,7 +3,7 @@
 
 [radio]
 # 観測 NIC を driver 名か USB path のどちらか1つで指定する（自動選択はしない）
-driver = "rtw89_8852cu"      # TP-Link Archer TXE70UH/A。Archer T2U Plus なら "rtw88_8821au"
+driver = "rtw89_8852cu"      # TP-Link Archer TXE70UH/A。ほかの NIC では、その driver 名にする
 # usb_path = "1-2"
 expected_country = "JP"      # 使う国の規制ドメイン。ホストの規制ドメインがこれと違えば、観測を始めずに止まる
 
@@ -14,7 +14,7 @@ dwell_ms_5g = 500
 dwell_ms_6g = 500
 # 5/6GHz の受信幅（20 か 80、既定 20）。どちらでも、どの 20MHz も1巡に1回ずつ主チャンネルにして受信する。
 # 80 なら 80MHz の幅で受信するので、広帯域のデータフレームも受かる。
-# TXE70UH/A 向け。T2U Plus では広帯域でフレームを振り分けられないので 20 にする
+# 80 は TXE70UH/A 向け。広い幅ではフレームを振り分けられない NIC もあるので、ほかの NIC では、まず 20 にする
 width_mhz = 80
 
 [storage]
