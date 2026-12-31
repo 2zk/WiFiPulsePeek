@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #ifndef __RTW89_PHY_H__
 #define __RTW89_PHY_H__
@@ -1058,6 +1061,13 @@ void rtw89_phy_cfo_parse(struct rtw89_dev *rtwdev, s16 cfo_val,
 			 struct rtw89_rx_phy_ppdu *phy_ppdu);
 void rtw89_phy_stat_track(struct rtw89_dev *rtwdev);
 void rtw89_phy_env_monitor_track(struct rtw89_dev *rtwdev);
+void rtw89_phy_mon_survey_start(struct rtw89_dev *rtwdev,
+				const struct rtw89_chan *chan);
+void rtw89_phy_mon_survey_stop(struct rtw89_dev *rtwdev);
+bool rtw89_phy_mon_survey_noise(struct rtw89_dev *rtwdev, s8 *noise);
+ssize_t rtw89_phy_mon_survey_show(struct rtw89_dev *rtwdev, char *buf);
+extern bool rtw89_monitor_survey_detail;
+void rtw89_phy_mon_survey_work(struct wiphy *wiphy, struct wiphy_work *work);
 void rtw89_phy_set_phy_regs(struct rtw89_dev *rtwdev, u32 addr, u32 mask,
 			    u32 val);
 void rtw89_phy_dig_reset(struct rtw89_dev *rtwdev, struct rtw89_bb_ctx *bb);

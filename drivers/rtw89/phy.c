@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #include "acpi.h"
 #include "chan.h"
@@ -6266,12 +6269,47 @@ void rtw89_phy_nhm_get_result(struct rtw89_dev *rtwdev, enum rtw89_band hw_band,
 		__rtw89_phy_nhm_get_result(rtwdev, bb, hw_band, ch_hw_value);
 }
 
+/* WiFiPulsePeek: IFS-CLM の区間ごとの回数のレジスタ。
+ * upstream は AX 世代で共通の R_IFS_HIS（0x1AD8、8 ビットずつ。8852A の場所）を読むが、
+ * 8852C では Realtek のドライバ（halbb の BB_IC_AX_AP2 の表）のとおり 0x1B50、0x1B54 に
+ * 16 ビットずつある。8852C で 0x1AD8 を読むと常に 0 で、回数が出なかった。
+ * 区間の設定（R_IFS_T1 など）と結果の残り（R_IFS_AVG_L など）の場所は、8852C でも同じ。
+ */
+static void rtw89_phy_ifs_clm_his_regs(struct rtw89_dev *rtwdev,
+				       u32 addr[RTW89_IFS_CLM_NUM],
+				       u32 mask[RTW89_IFS_CLM_NUM])
+{
+	const struct rtw89_ccx_regs *ccx = rtwdev->chip->phy_def->ccx;
+
+	if (rtwdev->chip->chip_id == RTL8852C) {
+		addr[0] = R_IFS_T1_HIS_8852C;
+		addr[1] = R_IFS_T1_HIS_8852C;
+		addr[2] = R_IFS_T3_HIS_8852C;
+		addr[3] = R_IFS_T3_HIS_8852C;
+		mask[0] = B_IFS_T1_HIS_8852C;
+		mask[1] = B_IFS_T2_HIS_8852C;
+		mask[2] = B_IFS_T3_HIS_8852C;
+		mask[3] = B_IFS_T4_HIS_8852C;
+		return;
+	}
+
+	addr[0] = ccx->ifs_his_addr;
+	addr[1] = ccx->ifs_his_addr;
+	addr[2] = ccx->ifs_his_addr2;
+	addr[3] = ccx->ifs_his_addr2;
+	mask[0] = ccx->ifs_t1_his_mask;
+	mask[1] = ccx->ifs_t2_his_mask;
+	mask[2] = ccx->ifs_t3_his_mask;
+	mask[3] = ccx->ifs_t4_his_mask;
+}
+
 static bool rtw89_phy_ifs_clm_get_result(struct rtw89_dev *rtwdev,
 					 struct rtw89_bb_ctx *bb)
 {
 	const struct rtw89_phy_gen_def *phy = rtwdev->chip->phy_def;
 	struct rtw89_env_monitor_info *env = &bb->env_monitor;
 	const struct rtw89_ccx_regs *ccx = phy->ccx;
+	u32 his_addr[RTW89_IFS_CLM_NUM], his_mask[RTW89_IFS_CLM_NUM];
 	u8 i = 0;
 
 	if (rtw89_phy_read32_idx(rtwdev, ccx->ifs_total_addr,
@@ -6300,19 +6338,12 @@ static bool rtw89_phy_ifs_clm_get_result(struct rtw89_dev *rtwdev,
 		rtw89_phy_read32_idx(rtwdev, ccx->ifs_clm_fa_addr,
 				     ccx->ifs_clm_ofdm_fa_mask, bb->phy_idx);
 
-	env->ifs_clm_his[0] =
-		rtw89_phy_read32_idx(rtwdev, ccx->ifs_his_addr,
-				     ccx->ifs_t1_his_mask, bb->phy_idx);
-	env->ifs_clm_his[1] =
-		rtw89_phy_read32_idx(rtwdev, ccx->ifs_his_addr,
-				     ccx->ifs_t2_his_mask, bb->phy_idx);
-
-	env->ifs_clm_his[2] =
-		rtw89_phy_read32_idx(rtwdev, ccx->ifs_his_addr2,
-				     ccx->ifs_t3_his_mask, bb->phy_idx);
-	env->ifs_clm_his[3] =
-		rtw89_phy_read32_idx(rtwdev, ccx->ifs_his_addr2,
-				     ccx->ifs_t4_his_mask, bb->phy_idx);
+	/* WiFiPulsePeek: 回数のレジスタはチップで選ぶ（8852C は別の場所） */
+	rtw89_phy_ifs_clm_his_regs(rtwdev, his_addr, his_mask);
+	for (i = 0; i < RTW89_IFS_CLM_NUM; i++)
+		env->ifs_clm_his[i] =
+			rtw89_phy_read32_idx(rtwdev, his_addr[i], his_mask[i],
+					     bb->phy_idx);
 
 	env->ifs_clm_avg[0] =
 		rtw89_phy_read32_idx(rtwdev, ccx->ifs_avg_l_addr,
@@ -6555,6 +6586,524 @@ void rtw89_phy_env_monitor_track(struct rtw89_dev *rtwdev)
 
 	rtw89_for_each_active_bb(rtwdev, bb)
 		__rtw89_phy_env_monitor_track(rtwdev, bb);
+}
+
+/* WiFiPulsePeek: モニタ IF だけのときの survey（docs/design.md「ドライバの改修」）
+ *
+ * チャンネルを設定するたびに累計を 0 に戻し、IFS-CLM を短い窓で繰り返し測って、
+ * 窓ごとの時間を足していく。get_survey はこの累計を返す（dwell の前後の差で使う想定）。
+ * この間は ccx_manual_ctrl を立てて、track_work の IFS-CLM を止める。窓の結果は
+ * upstream と同じ rtw89_phy_ifs_clm_get_result() で読むので、IFS-CLM の結果を使う
+ * DIG（rtw89_phy_dig_igi_offset_by_env）と TAS の入力も窓ごとに更新される。
+ * 受信と測定だけで、送信には関わらない。
+ *
+ *   rx   = CCA の時間（CCK、OFDM。誤検出を除く）
+ *   busy = rx + 誤検出（CCK、OFDM）+ EDCCA（CCA なし）+ 送信。窓の長さを超えない
+ *   tx   = 送信の時間
+ */
+#define RTW89_MON_SURVEY_WINDOW_MS 100
+#define RTW89_MON_SURVEY_MARGIN_MS 5
+#define RTW89_MON_SURVEY_RETRY_MS 5
+#define RTW89_MON_SURVEY_MAX_PENDING_MISSES 10
+
+/* WiFiPulsePeek: 雑音レベル
+ *
+ * IFS-CLM と同じ窓で NHM（電波の強さの分布）を測り、dwell の分布の重み付き平均を
+ * survey の noise として返す。upstream（8852A の scan の間の測定）とは次の点を変える。
+ *   - 受信中（CCA）の時間を含めない。受信中の電波の強さが混ざると、混んだチャンネル
+ *     ほど高く出るため。
+ *   - しきい値を −106 dBm から区切る。upstream の最初のしきい値は −92 dBm で、
+ *     静かなチャンネルの雑音がすべて最初の区間に入るため。−100 dBm からでは、
+ *     6GHz の上の方などで最初の区間に張り付いた。
+ *   - 最後の区間（回避策の値 RTW89_NHM_WA_TH 以上）は雑音の計算に含めない。
+ *     upstream（rtw89_nhm_weighted_avg）は最初の区間に足すが、この区間はしきい値の
+ *     表によらずチャンネルごとに一定の割合で現れ、低い値の分布ともつながらないので、
+ *     雑音ではないと判断した。
+ * しきい値は dBm + MAX_RSSI（0.5dB 単位）。最後は upstream と同じ回避策の値にする。
+ * monitor_noise=N にすると測らない（実行中に変えられる。次の切替から効く）。
+ */
+static bool rtw89_monitor_noise = true;
+module_param_named(monitor_noise, rtw89_monitor_noise, bool, 0644);
+MODULE_PARM_DESC(monitor_noise,
+		 "Set N to stop measuring the noise floor with only a monitor interface (WiFiPulsePeek)");
+
+#define RTW89_MON_NHM_TH(dbm) (((dbm) + MAX_RSSI) << RTW89_NHM_TH_FACTOR)
+
+/* −106 dBm から 3 dB 刻み、上は −81、−75 dBm で区切る */
+static const u8 rtw89_mon_nhm_th[RTW89_NHM_TH_NUM] = {
+	RTW89_MON_NHM_TH(-106), RTW89_MON_NHM_TH(-103), RTW89_MON_NHM_TH(-100),
+	RTW89_MON_NHM_TH(-97), RTW89_MON_NHM_TH(-94), RTW89_MON_NHM_TH(-91),
+	RTW89_MON_NHM_TH(-88), RTW89_MON_NHM_TH(-85), RTW89_MON_NHM_TH(-81),
+	RTW89_MON_NHM_TH(-75), RTW89_NHM_WA_TH,
+};
+
+/* WiFiPulsePeek: 2.4GHz のしきい値。上の表の −106 dBm の代わりに −62 dBm で区切る。
+ * 2.4GHz では、使用中と判断されない強い電波が −75 dBm 以上の区間に集まり、−106 dBm 未満は
+ * ほとんどない（空き時間の約 0.06%）。区間は 1 つずつずれるので、rtw89_phy_mon_nhm_add で
+ * 上の表の区間に直して足す。EDCCA のしきい値（送信の判定に使う）とは別の、測定だけの値。
+ */
+static const u8 rtw89_mon_nhm_th_2ghz[RTW89_NHM_TH_NUM] = {
+	RTW89_MON_NHM_TH(-103), RTW89_MON_NHM_TH(-100), RTW89_MON_NHM_TH(-97),
+	RTW89_MON_NHM_TH(-94), RTW89_MON_NHM_TH(-91), RTW89_MON_NHM_TH(-88),
+	RTW89_MON_NHM_TH(-85), RTW89_MON_NHM_TH(-81), RTW89_MON_NHM_TH(-75),
+	RTW89_MON_NHM_TH(-62), RTW89_NHM_WA_TH,
+};
+
+static bool rtw89_phy_mon_nhm_supported(struct rtw89_dev *rtwdev)
+{
+	const struct rtw89_chip_info *chip = rtwdev->chip;
+
+	/* NHM の完了フラグ（R_NHM_AX）が AX 世代の位置にあるチップだけ */
+	return chip->chip_gen == RTW89_CHIP_AX &&
+	       chip->nhm_report && chip->nhm_th;
+}
+
+/* NHM のレジスタを、レジスタごとに 1 回の読み出しと 1 回の書き込みでまとめて変える
+ * （欄ごとに書くと USB の転送が増え、切替が遅くなるため）。bb は PHY_0 だけを使うので、
+ * PHY_1 のアドレスの補正（rtw89_phy_*_idx）は要らない。
+ */
+#define RTW89_MON_NHM_REGS 6
+
+struct rtw89_mon_reg {
+	u32 addr;
+	u32 val;
+};
+
+static u32 *rtw89_mon_reg_get(struct rtw89_dev *rtwdev, struct rtw89_mon_reg *regs,
+			      u8 *n, u32 addr)
+{
+	u8 i;
+
+	for (i = 0; i < *n; i++)
+		if (regs[i].addr == addr)
+			return &regs[i].val;
+
+	if (WARN_ON_ONCE(*n >= RTW89_MON_NHM_REGS))
+		return NULL;
+
+	regs[*n].addr = addr;
+	regs[*n].val = rtw89_phy_read32(rtwdev, addr);
+	return &regs[(*n)++].val;
+}
+
+static bool rtw89_mon_reg_set(struct rtw89_dev *rtwdev, struct rtw89_mon_reg *regs,
+			      u8 *n, u32 addr, u32 mask, u32 data)
+{
+	u32 *val = rtw89_mon_reg_get(rtwdev, regs, n, addr);
+
+	if (!val)
+		return false;
+
+	*val = (*val & ~mask) | ((data << __ffs(mask)) & mask);
+	return true;
+}
+
+/* NHM を有効にし、窓の長さ、CCA を含めないこと、しきい値を設定する。窓ごとには
+ * rtw89_phy_ccx_trigger() で測り直すだけにする（ほかに NHM を設定する処理は、
+ * support_noise が false のチップでは動かない）。設定できなければ false。
+ */
+static bool rtw89_phy_mon_nhm_setup(struct rtw89_dev *rtwdev,
+				    struct rtw89_bb_ctx *bb)
+{
+	const struct rtw89_ccx_regs *ccx = rtwdev->chip->phy_def->ccx;
+	const struct rtw89_chip_info *chip = rtwdev->chip;
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	struct rtw89_mon_reg regs[RTW89_MON_NHM_REGS];
+	const struct rtw89_reg_def *nhm_th;
+	u32 period, unit_idx;
+	const u8 *th;
+	bool ok = true;
+	u8 n = 0, i;
+
+	rtw89_phy_ccx_ms_to_period_unit(rtwdev, RTW89_MON_SURVEY_WINDOW_MS,
+					&period, &unit_idx);
+
+	ok &= rtw89_mon_reg_set(rtwdev, regs, &n, ccx->nhm_config,
+				ccx->nhm_en_mask, 1);
+	ok &= rtw89_mon_reg_set(rtwdev, regs, &n, ccx->nhm_method,
+				ccx->nhm_pwr_method_msk, ccx->nhm_pwr_method_msk >>
+				__ffs(ccx->nhm_pwr_method_msk));
+	ok &= rtw89_mon_reg_set(rtwdev, regs, &n, ccx->nhm_config,
+				ccx->nhm_period_mask, period);
+	/* upstream の rtw89_phy_nhm_set は単位の欄に period を書くが、ここは単位を書く */
+	ok &= rtw89_mon_reg_set(rtwdev, regs, &n, ccx->nhm_config,
+				ccx->nhm_unit_mask, unit_idx);
+	ok &= rtw89_mon_reg_set(rtwdev, regs, &n, ccx->nhm_config,
+				ccx->nhm_include_cca_mask, 0);
+
+	s->nhm_2ghz = s->channel->band == NL80211_BAND_2GHZ;
+	th = s->nhm_2ghz ? rtw89_mon_nhm_th_2ghz : rtw89_mon_nhm_th;
+	for (i = 0; i < RTW89_NHM_TH_NUM; i++) {
+		nhm_th = &(*chip->nhm_th)[i];
+		ok &= rtw89_mon_reg_set(rtwdev, regs, &n, nhm_th->addr,
+					nhm_th->mask, th[i]);
+	}
+
+	if (!ok)
+		return false;
+
+	for (i = 0; i < n; i++)
+		rtw89_phy_write32(rtwdev, regs[i].addr, regs[i].val);
+
+	/* upstream の NHM の状態は、次に設定するときに書き直させる（8852A で scan の
+	 * NHM が CCA を含めずに測ったままにならないよう、CCA の状態も合わせる）
+	 */
+	bb->env_monitor.nhm_mntr_time = 0;
+	bb->env_monitor.nhm_include_cca = false;
+
+	return true;
+}
+
+/* 窓の NHM の分布を、rtw89_mon_nhm_th の区間の累計に足す。2.4GHz の表では、区間 i
+ * （−75 dBm 未満）が rtw89_mon_nhm_th の区間 i + 1 にあたり、最初の区間（−103 dBm 未満）は
+ * −106 dBm 未満も含めて区間 1 に足す。−75 dBm 以上は 2 つの区間を合わせ、−62 dBm 以上の
+ * 分を別にも足す。最後の区間（回避策のしきい値以上）はどちらの表でも同じ。
+ */
+static void rtw89_phy_mon_nhm_add(struct rtw89_mon_survey *s, const u32 *cnt)
+{
+	u8 i;
+
+	if (!s->nhm_2ghz) {
+		for (i = 0; i < RTW89_NHM_RPT_NUM; i++)
+			s->nhm_hist[i] += cnt[i];
+		return;
+	}
+
+	for (i = 0; i < RTW89_NHM_RPT_NUM - 2; i++)
+		s->nhm_hist[i + 1] += cnt[i];
+	s->nhm_hist[RTW89_NHM_RPT_NUM - 2] += cnt[RTW89_NHM_RPT_NUM - 2];
+	s->nhm_hist[RTW89_NHM_RPT_NUM - 1] += cnt[RTW89_NHM_RPT_NUM - 1];
+	s->nhm_over_62 += cnt[RTW89_NHM_RPT_NUM - 2];
+}
+
+/* 窓の NHM の分布を累計に足す。完了していなければ false */
+static bool rtw89_phy_mon_nhm_collect(struct rtw89_dev *rtwdev,
+				      struct rtw89_bb_ctx *bb)
+{
+	const struct rtw89_ccx_regs *ccx = rtwdev->chip->phy_def->ccx;
+	const struct rtw89_chip_info *chip = rtwdev->chip;
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	struct rtw89_mon_reg regs[RTW89_MON_NHM_REGS];
+	const struct rtw89_reg_def *rpt;
+	u32 cnt[RTW89_NHM_RPT_NUM];
+	u32 *val;
+	u8 n = 0, i;
+
+	if (!(rtw89_phy_read32(rtwdev, ccx->nhm) & ccx->nhm_ready))
+		return false;
+
+	/* 区間の数は 12、レジスタは 6 つなので、レジスタごとに 1 回だけ読む */
+	for (i = 0; i < RTW89_NHM_RPT_NUM; i++) {
+		rpt = &(*chip->nhm_report)[i];
+		val = rtw89_mon_reg_get(rtwdev, regs, &n, rpt->addr);
+		if (!val)
+			return false;
+		cnt[i] = (*val & rpt->mask) >> __ffs(rpt->mask);
+	}
+
+	/* 2.4GHz では rtw89_mon_nhm_th_2ghz の区間のまま出す（monitor_survey とは 1 つずれる） */
+	rtw89_debug(rtwdev, RTW89_DBG_PHY_TRACK,
+		    "[MON_SURVEY] nhm={%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u}\n",
+		    cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6],
+		    cnt[7], cnt[8], cnt[9], cnt[10], cnt[11]);
+
+	/* 最後の区間（回避策のしきい値以上）も累計に持ち、monitor_survey で見られるように
+	 * する。雑音の計算には含めない（rtw89_phy_mon_survey_noise）
+	 */
+	rtw89_phy_mon_nhm_add(s, cnt);
+	s->nhm_windows++;
+
+	return true;
+}
+
+/* dwell の NHM の分布の重み付き平均を dBm で返す。分布がなければ false。
+ * 区間の代表値は rtw89_nhm_weighted_avg と同じ決め方にする（最初の区間は最初の
+ * しきい値の 1dB 下、途中は両端の中央、回避策の手前の区間は最後の有効なしきい値の
+ * 1dB 上）。最後の区間（回避策のしきい値以上）は含めない。
+ */
+bool rtw89_phy_mon_survey_noise(struct rtw89_dev *rtwdev, s8 *noise)
+{
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	const u8 *th = rtw89_mon_nhm_th;
+	u64 weighted = 0, sum = 0;
+	u32 weight;
+	u8 i;
+
+	if (!s->running || !s->nhm || !s->nhm_windows)
+		return false;
+
+	for (i = 0; i < RTW89_NHM_RPT_NUM - 1; i++) {
+		if (i == 0)
+			weight = th[0] - RTW89_NHM_WEIGHT_OFFSET;
+		else if (i == RTW89_NHM_RPT_NUM - 2)
+			weight = th[RTW89_NHM_TH_NUM - 2] + RTW89_NHM_WEIGHT_OFFSET;
+		else
+			weight = (th[i - 1] + th[i]) / 2;
+
+		weighted += s->nhm_hist[i] * weight;
+		sum += s->nhm_hist[i];
+	}
+
+	if (!sum)
+		return false;
+
+	/* 0.5dB 単位の平均を四捨五入して dB にし、dBm に直す */
+	*noise = (s8)((div64_u64(weighted, sum) + 1) >> RTW89_NHM_TH_FACTOR) - MAX_RSSI;
+
+	return true;
+}
+
+/* WiFiPulsePeek: busy の内訳と空き時間の分布
+ *
+ * sysfs の monitor_survey（core.c）で、今のチャンネルの累計を「名前 値」の行で返す。
+ * survey と同じく、チャンネルを設定するたびに 0 に戻る（dwell の前後の差で使う想定）。
+ *   cck_rx_us、ofdm_rx_us  CCA の時間（誤検出を除く）。足すと survey の rx（頭打ちの前）
+ *   cck_fa_us、ofdm_fa_us  誤検出の時間
+ *   edcca_us               EDCCA の時間（CCA なし）
+ *   ifs_upper_us           空き時間の区間の上端（4 区間。区間は idx で [th_l, th_h] なので、
+ *                          厳密には上端 + 1 単位未満）。しきい値は upstream の初期化のときに
+ *                          単位 32us で計算されたまま（64、256、1024、4096us）だが、100ms の窓の
+ *                          単位は 4us なので、実際の上端は 8、32、128、512us になる見込み
+ *   ifs_count              区間ごとの空き時間の回数。最後の区間より長い空き時間は数えない
+ *   ifs_total              空き時間の総数（R_IFSCNT。区間によらない）
+ *   ifs_saturated          どこかの区間の回数が欄の上限（8852C は 65535、ほかは 255）に
+ *                          達した窓の数
+ * 内訳は窓の長さで頭打ちにしないので、合計が survey の busy を超えることがある。
+ * 新しい値を測るのではなく、survey の窓で読んでいる値を足すだけ。
+ * monitor_survey_detail=N にすると、ロックを取らずに空を返す（実行中に変えられる）。
+ */
+
+bool rtw89_monitor_survey_detail = true;
+module_param_named(monitor_survey_detail, rtw89_monitor_survey_detail, bool, 0644);
+MODULE_PARM_DESC(monitor_survey_detail,
+		 "Set N to hide the busy breakdown in sysfs monitor_survey (WiFiPulsePeek)");
+
+ssize_t rtw89_phy_mon_survey_show(struct rtw89_dev *rtwdev, char *buf)
+{
+	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, RTW89_PHY_0);
+	struct rtw89_env_monitor_info *env = &bb->env_monitor;
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	u32 unit_us = CCX_US_BASE_RATIO << s->unit_idx;
+	ssize_t len = 0;
+	u8 i;
+
+	lockdep_assert_wiphy(rtwdev->hw->wiphy);
+
+	if (!s->running || !s->channel)
+		return 0;
+
+	len += sysfs_emit_at(buf, len, "frequency %u\n", s->channel->center_freq);
+	len += sysfs_emit_at(buf, len, "windows %u\n", s->windows);
+	len += sysfs_emit_at(buf, len, "active_us %llu\n", s->active_us);
+	len += sysfs_emit_at(buf, len, "busy_us %llu\n", s->busy_us);
+	len += sysfs_emit_at(buf, len, "tx_us %llu\n", s->tx_us);
+	len += sysfs_emit_at(buf, len, "cck_rx_us %llu\n", s->cck_rx_us);
+	len += sysfs_emit_at(buf, len, "ofdm_rx_us %llu\n", s->ofdm_rx_us);
+	len += sysfs_emit_at(buf, len, "cck_fa_us %llu\n", s->cck_fa_us);
+	len += sysfs_emit_at(buf, len, "ofdm_fa_us %llu\n", s->ofdm_fa_us);
+	len += sysfs_emit_at(buf, len, "edcca_us %llu\n", s->edcca_us);
+
+	len += sysfs_emit_at(buf, len, "ifs_upper_us");
+	for (i = 0; i < RTW89_IFS_CLM_NUM; i++)
+		len += sysfs_emit_at(buf, len, " %u", env->ifs_clm_th_h[i] * unit_us);
+	len += sysfs_emit_at(buf, len, "\nifs_count");
+	for (i = 0; i < RTW89_IFS_CLM_NUM; i++)
+		len += sysfs_emit_at(buf, len, " %llu", s->ifs_count[i]);
+	len += sysfs_emit_at(buf, len, "\nifs_total %llu\n", s->ifs_total);
+	len += sysfs_emit_at(buf, len, "ifs_saturated %u\n", s->ifs_saturated);
+
+	/* WiFiPulsePeek: NHM の窓の数と区間ごとの数。区間は rtw89_mon_nhm_th で、
+	 * 区間 0 は最初のしきい値より下、区間 i は th[i-1] 以上 th[i] 未満、区間 11 は
+	 * 回避策のしきい値（−1 dBm）以上（雑音の計算には含めない）。しきい値は負の数になり、
+	 * wpp は 0 以上の整数の行しか読まないので出さない。NHM を測っていない dwell では出さない。
+	 */
+	if (s->nhm) {
+		len += sysfs_emit_at(buf, len, "nhm_windows %u\nnhm_count", s->nhm_windows);
+		for (i = 0; i < RTW89_NHM_RPT_NUM; i++)
+			len += sysfs_emit_at(buf, len, " %llu", s->nhm_hist[i]);
+		len += sysfs_emit_at(buf, len, "\n");
+		/* 2.4GHz だけ、−62 dBm 以上の数（区間 10 の内数） */
+		if (s->nhm_2ghz)
+			len += sysfs_emit_at(buf, len, "nhm_over_62 %llu\n", s->nhm_over_62);
+	}
+
+	return len;
+}
+
+static void rtw89_phy_mon_survey_trigger(struct rtw89_dev *rtwdev,
+					 struct rtw89_bb_ctx *bb)
+{
+	struct rtw89_ccx_para_info para = {
+		.mntr_time = RTW89_MON_SURVEY_WINDOW_MS,
+		.rac_lv = RTW89_RAC_LV_1,
+		.ifs_clm_app = RTW89_IFS_CLM_BACKGROUND,
+	};
+
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	u8 sel = RTW89_PHY_ENV_MON_IFS_CLM;
+
+	rtw89_phy_ccx_racing_release(rtwdev, bb);
+	if (rtw89_phy_ifs_clm_set(rtwdev, bb, &para))
+		return;
+
+	if (s->nhm)
+		sel |= RTW89_PHY_ENV_MON_NHM;
+
+	rtw89_phy_ccx_trigger(rtwdev, bb, sel);
+	/* 換算に使う窓の長さと単位を控える（NHM も同じ変数を書き換えるため） */
+	s->period = bb->env_monitor.ccx_period;
+	s->unit_idx = bb->env_monitor.ccx_unit_idx;
+	s->pending_misses = 0;
+}
+
+static bool rtw89_phy_mon_survey_collect(struct rtw89_dev *rtwdev,
+					 struct rtw89_bb_ctx *bb)
+{
+	struct rtw89_env_monitor_info *env = &bb->env_monitor;
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	u32 unit_us = CCX_US_BASE_RATIO << s->unit_idx;
+	u32 tx, edcca, cck_cca, ofdm_cca, cck_fa, ofdm_fa;
+	u32 his_addr[RTW89_IFS_CLM_NUM], his_mask[RTW89_IFS_CLM_NUM];
+	u32 period = s->period, rx, busy;
+	u8 i;
+
+	/* upstream と同じ読み方で env->ifs_clm_* を更新する（DIG と TAS も使う） */
+	if (!rtw89_phy_ifs_clm_get_result(rtwdev, bb))
+		return false;
+
+	tx = env->ifs_clm_tx;
+	edcca = env->ifs_clm_edcca_excl_cca;
+	cck_cca = env->ifs_clm_cckcca_excl_fa;
+	ofdm_cca = env->ifs_clm_ofdmcca_excl_fa;
+	cck_fa = env->ifs_clm_cckfa;
+	ofdm_fa = env->ifs_clm_ofdmfa;
+
+	rx = min(cck_cca + ofdm_cca, period);
+	busy = min(cck_cca + ofdm_cca + cck_fa + ofdm_fa + edcca + tx, period);
+
+	s->active_us += (u64)period * unit_us;
+	s->busy_us += (u64)busy * unit_us;
+	s->rx_us += (u64)rx * unit_us;
+	s->tx_us += (u64)min(tx, period) * unit_us;
+	s->windows++;
+
+	/* WiFiPulsePeek: busy の内訳と空き時間の分布。読んだ値を足すだけ */
+	s->cck_rx_us += (u64)cck_cca * unit_us;
+	s->ofdm_rx_us += (u64)ofdm_cca * unit_us;
+	s->cck_fa_us += (u64)cck_fa * unit_us;
+	s->ofdm_fa_us += (u64)ofdm_fa * unit_us;
+	s->edcca_us += (u64)edcca * unit_us;
+	for (i = 0; i < RTW89_IFS_CLM_NUM; i++)
+		s->ifs_count[i] += env->ifs_clm_his[i];
+	s->ifs_total += env->ifs_clm_total_ifs;
+	/* 回数の欄の幅はチップで違う（8852C は 16 ビット、ほかの AX は 8 ビット）。
+	 * 上限に達した窓は、その区間の回数が実際より少ないことがあるので数えておく
+	 */
+	rtw89_phy_ifs_clm_his_regs(rtwdev, his_addr, his_mask);
+	for (i = 0; i < RTW89_IFS_CLM_NUM; i++) {
+		if (env->ifs_clm_his[i] >= his_mask[i] >> __ffs(his_mask[i])) {
+			s->ifs_saturated++;
+			break;
+		}
+	}
+
+	rtw89_debug(rtwdev, RTW89_DBG_PHY_TRACK,
+		    "[MON_SURVEY] period=%u unit=%uus tx=%u edcca=%u cca={%u,%u} fa={%u,%u}\n",
+		    period, unit_us, tx, edcca, cck_cca, ofdm_cca, cck_fa, ofdm_fa);
+
+	/* WiFiPulsePeek: NHM は IFS-CLM と同じ窓。終わっていなければこの窓の分は数えない */
+	if (s->nhm && !rtw89_phy_mon_nhm_collect(rtwdev, bb))
+		s->nhm_misses++;
+
+	return true;
+}
+
+void rtw89_phy_mon_survey_stop(struct rtw89_dev *rtwdev)
+{
+	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, RTW89_PHY_0);
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+
+	lockdep_assert_wiphy(rtwdev->hw->wiphy);
+
+	wiphy_delayed_work_cancel(rtwdev->hw->wiphy, &rtwdev->mon_survey_work);
+	if (!s->running)
+		return;
+
+	s->running = false;
+	s->channel = NULL;
+	bb->env_monitor.ccx_manual_ctrl = false;
+}
+
+void rtw89_phy_mon_survey_start(struct rtw89_dev *rtwdev,
+				const struct rtw89_chan *chan)
+{
+	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, RTW89_PHY_0);
+	enum nl80211_band band = rtw89_hw_to_nl80211_band(chan->band_type);
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	struct ieee80211_channel *channel;
+	int freq;
+
+	lockdep_assert_wiphy(rtwdev->hw->wiphy);
+
+	freq = ieee80211_channel_to_frequency(chan->primary_channel, band);
+	channel = ieee80211_get_channel(rtwdev->hw->wiphy, freq);
+	if (!channel) {
+		rtw89_phy_mon_survey_stop(rtwdev);
+		return;
+	}
+
+	/* WiFiPulsePeek: 前の窓の work が残っていると、新しい窓を早く読んで捨ててしまう */
+	wiphy_delayed_work_cancel(rtwdev->hw->wiphy, &rtwdev->mon_survey_work);
+
+	memset(s, 0, sizeof(*s));
+	s->running = true;
+	s->channel = channel;
+	bb->env_monitor.ccx_manual_ctrl = true;
+	/* 窓の長さを必ず設定し直す（NHM などが周期を変えていることがあるため） */
+	bb->env_monitor.ifs_clm_mntr_time = 0;
+
+	/* WiFiPulsePeek: 雑音レベルも測る */
+	s->nhm = READ_ONCE(rtw89_monitor_noise) && rtw89_phy_mon_nhm_supported(rtwdev) &&
+		 rtw89_phy_mon_nhm_setup(rtwdev, bb);
+
+	rtw89_phy_mon_survey_trigger(rtwdev, bb);
+	wiphy_delayed_work_queue(rtwdev->hw->wiphy, &rtwdev->mon_survey_work,
+				 msecs_to_jiffies(RTW89_MON_SURVEY_WINDOW_MS +
+						  RTW89_MON_SURVEY_MARGIN_MS));
+}
+
+void rtw89_phy_mon_survey_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct rtw89_dev *rtwdev = container_of(work, struct rtw89_dev,
+						mon_survey_work.work);
+	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, RTW89_PHY_0);
+	struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+	unsigned int delay_ms;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!s->running || !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
+		return;
+
+	if (!rtw89_core_monitor_only(rtwdev)) {
+		rtw89_phy_mon_survey_stop(rtwdev);
+		return;
+	}
+
+	if (rtw89_phy_mon_survey_collect(rtwdev, bb)) {
+		rtw89_phy_mon_survey_trigger(rtwdev, bb);
+		delay_ms = RTW89_MON_SURVEY_WINDOW_MS + RTW89_MON_SURVEY_MARGIN_MS;
+	} else if (++s->pending_misses >= RTW89_MON_SURVEY_MAX_PENDING_MISSES) {
+		/* 窓が終わらないときは測り直す（この窓の分は数えない） */
+		s->misses++;
+		rtw89_phy_mon_survey_trigger(rtwdev, bb);
+		delay_ms = RTW89_MON_SURVEY_WINDOW_MS + RTW89_MON_SURVEY_MARGIN_MS;
+	} else {
+		delay_ms = RTW89_MON_SURVEY_RETRY_MS;
+	}
+
+	wiphy_delayed_work_queue(wiphy, &rtwdev->mon_survey_work,
+				 msecs_to_jiffies(delay_ms));
 }
 
 static bool rtw89_physts_ie_page_valid(struct rtw89_dev *rtwdev,

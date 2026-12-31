@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 #include <linux/ip.h>
 #include <linux/sort.h>
 #include <linux/udp.h>
@@ -24,6 +27,31 @@
 static bool rtw89_disable_ps_mode;
 module_param_named(disable_ps_mode, rtw89_disable_ps_mode, bool, 0644);
 MODULE_PARM_DESC(disable_ps_mode, "Set Y to disable low power mode");
+
+/* WiFiPulsePeek: モニタ IF だけのときに、チャンネル切替の較正を受信に要るものに限る。
+ * N にすると標準と同じ較正に戻る（実行中に変えられる）。
+ */
+static bool rtw89_monitor_rx_only_rfk = true;
+module_param_named(monitor_rx_only_rfk, rtw89_monitor_rx_only_rfk, bool, 0644);
+MODULE_PARM_DESC(monitor_rx_only_rfk,
+		 "Set N to run the full RF calibration even with only a monitor interface (WiFiPulsePeek)");
+
+/* WiFiPulsePeek: モニタ IF だけのときは、制御フレームも PPDU 状態（信号強度など）と
+ * 対応付ける。N にすると標準と同じに戻る（実行中に変えられる）。
+ */
+static bool rtw89_monitor_ctrl_ppdu_sts = true;
+module_param_named(monitor_ctrl_ppdu_sts, rtw89_monitor_ctrl_ppdu_sts, bool, 0644);
+MODULE_PARM_DESC(monitor_ctrl_ppdu_sts,
+		 "Set N to pass control frames without PPDU status in monitor mode (WiFiPulsePeek)");
+
+/* WiFiPulsePeek: モニタ IF だけのときは、自分宛てでないフレームでも PPDU 状態の SNR と
+ * EVM を読み、radiotap の vendor namespace で渡す。N にすると標準と同じに戻る
+ * （実行中に変えられる。次に受信した PPDU 状態から効く）。
+ */
+static bool rtw89_monitor_rx_quality = true;
+module_param_named(monitor_rx_quality, rtw89_monitor_rx_quality, bool, 0644);
+MODULE_PARM_DESC(monitor_rx_quality,
+		 "Set N to stop passing SNR and EVM in radiotap in monitor mode (WiFiPulsePeek)");
 
 #define RTW89_DEF_CHAN(_freq, _hw_val, _flags, _band)	\
 	{ .center_freq = _freq, .hw_value = _hw_val, .flags = _flags, .band = _band, }
@@ -487,6 +515,9 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
 		rtw89_set_channel(rtwdev);
 	}
 
+	/* WiFiPulsePeek: 受信用の較正で済ませるかを控える（rtw8852c_rfk_channel と同じ条件） */
+	rtwdev->rfk_rx_only = rtw89_core_monitor_rx_only(rtwdev);
+
 	if (chip->ops->rfk_channel)
 		chip->ops->rfk_channel(rtwdev, rtwvif_link);
 
@@ -494,6 +525,45 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
 		rtw89_entity_force_hw(rtwdev, RTW89_PHY_NUM);
 		rtw89_set_channel(rtwdev);
 	}
+}
+
+/* WiFiPulsePeek: vif がモニタ IF ひとつだけのとき true を返す（docs/design.md「ドライバの改修」）。
+ * pure_monitor_mode_vif は最後に追加した vif で決まるので、ほかの vif がないことも確かめる。
+ * wiphy のロックを持って呼ぶ。
+ */
+bool rtw89_core_monitor_only(struct rtw89_dev *rtwdev)
+{
+	struct rtw89_vif *mon = rtwdev->pure_monitor_mode_vif;
+	struct rtw89_vif *rtwvif;
+	unsigned int n = 0;
+
+	lockdep_assert_wiphy(rtwdev->hw->wiphy);
+
+	if (!mon)
+		return false;
+
+	rtw89_for_each_rtwvif(rtwdev, rtwvif) {
+		if (rtwvif != mon)
+			return false;
+		n++;
+	}
+
+	return n == 1;
+}
+
+/* WiFiPulsePeek: モニタ IF だけのとき（送信しないとき）は、チャンネル切替の較正を
+ * 受信に要るものに限る（docs/design.md「ドライバの改修」の例外）。monitor_rx_only_rfk=N なら false。
+ */
+bool rtw89_core_monitor_rx_only(struct rtw89_dev *rtwdev)
+{
+	return rtw89_monitor_rx_only_rfk && rtw89_core_monitor_only(rtwdev);
+}
+EXPORT_SYMBOL(rtw89_core_monitor_rx_only);
+
+/* WiFiPulsePeek: 受信の経路で見る mon_only を更新する。vif の追加・削除の後に呼ぶ。 */
+void rtw89_core_update_monitor_only(struct rtw89_dev *rtwdev)
+{
+	WRITE_ONCE(rtwdev->mon_only, rtw89_core_monitor_only(rtwdev));
 }
 
 static void rtw89_chip_rfk_channel_for_pure_mon_vif(struct rtw89_dev *rtwdev,
@@ -509,7 +579,67 @@ static void rtw89_chip_rfk_channel_for_pure_mon_vif(struct rtw89_dev *rtwdev,
 	if (!rtwvif_link)
 		return;
 
+	/* WiFiPulsePeek: chanctx が外れているとき（mac80211 がチャンネルを変える途中の
+	 * unassign など）は、既定のチャンネルに設定されるだけで、そのチャンネルでは受信しない。
+	 * 直後の assign で切替先のチャンネルを設定して較正するので、ここでは較正しない。
+	 */
+	if (!rtwvif_link->chanctx_assigned && rtw89_core_monitor_rx_only(rtwdev)) {
+		rtwdev->rfk_rx_only = true;
+		return;
+	}
+
 	rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
+}
+
+/* WiFiPulsePeek: モニタ IF だけでなくなったとき、最後の較正を受信用の較正で済ませて
+ * いたら、モニタ IF の今のチャンネルで標準と同じ較正をやり直す（docs/design.md「ドライバの改修」。
+ * モニタ以外の IF があるときは、送信のための較正も標準と同じにする）。
+ * mon は、モニタ IF だけだったときのモニタ IF。wiphy のロックを持って呼ぶ。
+ */
+void rtw89_core_monitor_rfk_restore(struct rtw89_dev *rtwdev,
+				    struct rtw89_vif *mon)
+{
+	struct rtw89_vif_link *rtwvif_link;
+
+	lockdep_assert_wiphy(rtwdev->hw->wiphy);
+
+	if (!rtwdev->rfk_rx_only)
+		return;
+
+	rtwvif_link = rtw89_vif_get_link_inst(mon, RTW89_PHY_0);
+	if (!rtwvif_link || !rtwvif_link->chanctx_assigned)
+		return;
+
+	/* モニタ IF だけではないので、ここでは標準と同じ較正になる */
+	rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
+}
+
+/* WiFiPulsePeek: モニタ IF だけで、切替先のチャンネルが設定されたときに survey の測定を
+ * 始め直す。chanctx が外れたとき（unassign）や、ほかの vif があるときは止める。
+ */
+static void rtw89_core_mon_survey_update(struct rtw89_dev *rtwdev,
+					 const struct rtw89_chan *chan,
+					 enum rtw89_phy_idx phy_idx)
+{
+	struct rtw89_vif *rtwvif = rtwdev->pure_monitor_mode_vif;
+	struct rtw89_vif_link *rtwvif_link;
+
+	if (phy_idx != RTW89_PHY_0)
+		return;
+
+	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
+	    !rtwvif || !rtw89_core_monitor_only(rtwdev))
+		goto stop;
+
+	rtwvif_link = rtw89_vif_get_link_inst(rtwvif, phy_idx);
+	if (!rtwvif_link || !rtwvif_link->chanctx_assigned)
+		goto stop;
+
+	rtw89_phy_mon_survey_start(rtwdev, chan);
+	return;
+
+stop:
+	rtw89_phy_mon_survey_stop(rtwdev);
 }
 
 static void __rtw89_set_channel(struct rtw89_dev *rtwdev,
@@ -542,6 +672,8 @@ static void __rtw89_set_channel(struct rtw89_dev *rtwdev,
 	rtw89_set_entity_state(rtwdev, phy_idx, true);
 
 	rtw89_chip_rfk_channel_for_pure_mon_vif(rtwdev, phy_idx);
+
+	rtw89_core_mon_survey_update(rtwdev, chan, phy_idx);
 }
 
 int rtw89_set_channel(struct rtw89_dev *rtwdev)
@@ -2094,6 +2226,14 @@ static void rtw89_core_parse_phy_status_ie01(struct rtw89_dev *rtwdev,
 	if (phy_ppdu->rate < RTW89_HW_RATE_OFDM6)
 		return;
 
+	/* WiFiPulsePeek: モニタ IF だけのときは、自分宛てでなくても SNR と EVM を読む */
+	if (READ_ONCE(rtw89_monitor_rx_quality) && READ_ONCE(rtwdev->mon_only)) {
+		phy_ppdu->mon_rxq.avg_snr = le32_get_bits(ie->w2, RTW89_PHY_STS_IE01_W2_AVG_SNR);
+		phy_ppdu->mon_rxq.evm_max = le32_get_bits(ie->w2, RTW89_PHY_STS_IE01_W2_EVM_MAX);
+		phy_ppdu->mon_rxq.evm_min = le32_get_bits(ie->w2, RTW89_PHY_STS_IE01_W2_EVM_MIN);
+		phy_ppdu->mon_rxq.has = true;
+	}
+
 	if (!phy_ppdu->to_self)
 		return;
 
@@ -3132,8 +3272,10 @@ static void rtw89_core_update_radiotap_eht(struct rtw89_dev *rtwdev,
 	len = sizeof(*tlv) + ALIGN(eht_len, 4) +
 	      sizeof(*tlv) + ALIGN(usig_len, 4);
 
+	/* WiFiPulsePeek: 受信の品質の TLV を先に置いたときは、そのフレームの頭を保つ */
+	if (!(rx_status->flag & RX_FLAG_RADIOTAP_TLV_AT_END))
+		skb_reset_mac_header(skb);
 	rx_status->flag |= RX_FLAG_RADIOTAP_TLV_AT_END;
-	skb_reset_mac_header(skb);
 
 	/* EHT */
 	tlv = skb_push(skb, len);
@@ -3175,9 +3317,38 @@ static void rtw89_core_update_radiotap_eht(struct rtw89_dev *rtwdev,
 		le32_encode_bits(bw, IEEE80211_RADIOTAP_EHT_USIG_COMMON_BW);
 }
 
+/* WiFiPulsePeek: 受信の品質（SNR、EVM）を radiotap の vendor namespace の TLV で渡す。
+ * OUI は U/L ビットを立てた（どの組織にも割り当てられない）02:57:50 で、wpp だけが読む。
+ * 中身は 4 バイト: SNR（dB）、EVM の最小と最大（0.25dB 単位。IE01 の値のまま）、予約（0）。
+ * 形式は drivers/README.md。mac80211 は TLV をそのまま radiotap の後ろに写す。
+ */
+static const u8 rtw89_rxq_oui[3] = {0x02, 0x57, 0x50};
+
+static void rtw89_core_update_radiotap_rxq(struct sk_buff *skb,
+					   struct ieee80211_rx_status *rx_status,
+					   const struct rtw89_rx_phy_ppdu *phy_ppdu)
+{
+	struct ieee80211_radiotap_vendor_tlv *tlv;
+
+	rx_status->flag |= RX_FLAG_RADIOTAP_TLV_AT_END;
+	skb_reset_mac_header(skb);
+
+	tlv = skb_push(skb, RTW89_RADIOTAP_ROOM_RXQ);
+	memset(tlv, 0, RTW89_RADIOTAP_ROOM_RXQ);
+	tlv->type = cpu_to_le16(IEEE80211_RADIOTAP_VENDOR_NAMESPACE);
+	tlv->len = cpu_to_le16(sizeof(tlv->content) + RTW89_RXQ_DATA_LEN);
+	memcpy(tlv->content.oui, rtw89_rxq_oui, sizeof(rtw89_rxq_oui));
+	tlv->content.oui_subtype = 0;
+	tlv->content.vendor_type = cpu_to_le16(1);
+	tlv->content.data[0] = phy_ppdu->mon_rxq.avg_snr;
+	tlv->content.data[1] = phy_ppdu->mon_rxq.evm_min;
+	tlv->content.data[2] = phy_ppdu->mon_rxq.evm_max;
+}
+
 static void rtw89_core_update_radiotap(struct rtw89_dev *rtwdev,
 				       struct sk_buff *skb,
-				       struct ieee80211_rx_status *rx_status)
+				       struct ieee80211_rx_status *rx_status,
+				       const struct rtw89_rx_phy_ppdu *phy_ppdu)
 {
 	static const struct ieee80211_radiotap_he known_he = {
 		.data1 = cpu_to_le16(IEEE80211_RADIOTAP_HE_DATA1_DATA_MCS_KNOWN |
@@ -3190,6 +3361,14 @@ static void rtw89_core_update_radiotap(struct rtw89_dev *rtwdev,
 
 	if (!(rtwdev->hw->conf.flags & IEEE80211_CONF_MONITOR))
 		return;
+
+	/* TLV はフレームの直前に置く。HE の欄はその前、EHT の TLV はその前に足す。
+	 * モニタになる前に割り当てた skb は余白が足りないことがあるので、確かめる
+	 */
+	if (phy_ppdu && phy_ppdu->mon_rxq.has && phy_ppdu->mon_rxq.match &&
+	    skb_headroom(skb) >= RTW89_RADIOTAP_ROOM_RXQ +
+				 max(RTW89_RADIOTAP_ROOM_HE, RTW89_RADIOTAP_ROOM_EHT))
+		rtw89_core_update_radiotap_rxq(skb, rx_status, phy_ppdu);
 
 	if (rx_status->encoding == RX_ENC_HE) {
 		rx_status->flag |= RX_FLAG_RADIOTAP_HE;
@@ -3299,7 +3478,7 @@ static void rtw89_core_rx_to_mac80211(struct rtw89_dev *rtwdev,
 	rtw89_core_hw_to_sband_rate(rx_status);
 	rtw89_core_rx_stats(rtwdev, phy_ppdu, desc_info, skb_ppdu);
 	rtw89_core_update_rx_status_by_ppdu(rtwdev, rx_status, phy_ppdu);
-	rtw89_core_update_radiotap(rtwdev, skb_ppdu, rx_status);
+	rtw89_core_update_radiotap(rtwdev, skb_ppdu, rx_status, phy_ppdu);
 	rtw89_core_validate_rx_signal(rx_status);
 	rtw89_core_update_rx_freq_from_ie(rtwdev, skb_ppdu, rx_status);
 	rtw89_core_correct_mcc_chan(rtwdev, desc_info, rx_status, phy_ppdu);
@@ -3327,8 +3506,11 @@ static void rtw89_core_rx_pending_skb(struct rtw89_dev *rtwdev,
 	skb_queue_walk_safe(&rtwdev->ppdu_sts.rx_queue[band], skb_ppdu, tmp) {
 		skb_unlink(skb_ppdu, &rtwdev->ppdu_sts.rx_queue[band]);
 		rx_status = IEEE80211_SKB_RXCB(skb_ppdu);
-		if (rtw89_core_rx_ppdu_match(rtwdev, desc_info, rx_status))
+		phy_ppdu->mon_rxq.match = false;	/* WiFiPulsePeek */
+		if (rtw89_core_rx_ppdu_match(rtwdev, desc_info, rx_status)) {
 			rtw89_chip_query_ppdu(rtwdev, phy_ppdu, rx_status);
+			phy_ppdu->mon_rxq.match = true;
+		}
 		rtw89_correct_cck_chan(rtwdev, rx_status);
 		rtw89_core_rx_to_mac80211(rtwdev, phy_ppdu, desc_info, skb_ppdu, rx_status);
 	}
@@ -3799,6 +3981,7 @@ void rtw89_core_rx(struct rtw89_dev *rtwdev,
 	struct rtw89_ppdu_sts_info *ppdu_sts = &rtwdev->ppdu_sts;
 	u8 ppdu_cnt = desc_info->ppdu_cnt;
 	u8 band = desc_info->bb_sel ? RTW89_PHY_1 : RTW89_PHY_0;
+	u32 ppdu_filter = PPDU_FILTER_BITMAP;
 
 	if (desc_info->pkt_type != RTW89_CORE_RX_TYPE_WIFI) {
 		rtw89_core_rx_process_report(rtwdev, desc_info, skb);
@@ -3810,12 +3993,29 @@ void rtw89_core_rx(struct rtw89_dev *rtwdev,
 		ppdu_sts->curr_rx_ppdu_cnt[band] = ppdu_cnt;
 	}
 
+	/* WiFiPulsePeek: 802.11 の部分が FCS の長さ以下しかないフレームは渡さずに捨てる。
+	 * FCS 不良も受け取る設定（FIF_FCSFAIL）では、1〜4 バイトの切れ端が届くことがある。
+	 * RX_INCLUDES_FCS なので、mac80211 はこれを「driver bug」として WARN（rx.c の
+	 * ieee80211_rx_monitor）を出し、どのみち捨てる。前の PPDU の待ちを流した後に捨て、
+	 * ほかのフレームの扱いは変えない。
+	 */
+	if (unlikely(skb->len <= FCS_LEN)) {
+		rtw89_debug(rtwdev, RTW89_DBG_UNEXP,
+			    "drop short rx frame: len=%u crc32_err=%d\n",
+			    skb->len, desc_info->crc32_err);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
 	rx_status = IEEE80211_SKB_RXCB(skb);
 	memset(rx_status, 0, sizeof(*rx_status));
 	rtw89_core_update_rx_status(rtwdev, skb, desc_info, rx_status);
 	rtw89_core_rx_pkt_hdl(rtwdev, skb, desc_info);
+	/* WiFiPulsePeek: モニタ IF だけのときは制御フレームも PPDU 状態を待つ */
+	if (READ_ONCE(rtw89_monitor_ctrl_ppdu_sts) && READ_ONCE(rtwdev->mon_only))
+		ppdu_filter |= PHYSTS_CTRL;
 	if (desc_info->long_rxdesc &&
-	    BIT(desc_info->frame_type) & PPDU_FILTER_BITMAP)
+	    BIT(desc_info->frame_type) & ppdu_filter)
 		skb_queue_tail(&ppdu_sts->rx_queue[band], skb);
 	else
 		rtw89_core_rx_to_mac80211(rtwdev, NULL, desc_info, skb, rx_status);
@@ -5869,6 +6069,9 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
 
 	lockdep_assert_wiphy(wiphy);
 
+	/* WiFiPulsePeek: survey の測定を止める */
+	rtw89_phy_mon_survey_stop(rtwdev);
+
 	/* Prvent to stop twice; enter_ips and ops_stop */
 	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
 		return;
@@ -6125,6 +6328,7 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
 	wiphy_delayed_work_init(&rtwdev->coex_bt_devinfo_work, rtw89_coex_bt_devinfo_work);
 	wiphy_delayed_work_init(&rtwdev->coex_rfk_chk_work, rtw89_coex_rfk_chk_work);
 	wiphy_delayed_work_init(&rtwdev->cfo_track_work, rtw89_phy_cfo_track_work);
+	wiphy_delayed_work_init(&rtwdev->mon_survey_work, rtw89_phy_mon_survey_work);
 	wiphy_delayed_work_init(&rtwdev->mcc_prepare_done_work, rtw89_mcc_prepare_done_work);
 	wiphy_delayed_work_init(&rtwdev->tx_wait_work, rtw89_tx_wait_work);
 	INIT_DELAYED_WORK(&rtwdev->forbid_ba_work, rtw89_forbid_ba_work);
@@ -6729,6 +6933,35 @@ static void rtw89_core_unregister_hw(struct rtw89_dev *rtwdev)
 	ieee80211_unregister_hw(hw);
 }
 
+/* WiFiPulsePeek: モニタ IF だけのときの busy の内訳と空き時間の分布。
+ * /sys/class/net/<モニタ IF>/device/monitor_survey で読む（読み取り専用）。
+ * survey と同じ時点の値にするため、wiphy のロックを持って読む。ロックを持ったまま
+ * このファイルを消すと、読んでいる途中のものと待ち合って止まるので、消すのは
+ * rtw89_core_unregister の最初（ロックを持たない）で行う。
+ */
+static ssize_t monitor_survey_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct ieee80211_hw *hw = dev_get_drvdata(dev);
+	struct rtw89_dev *rtwdev;
+	ssize_t len;
+
+	if (!hw)
+		return -ENODEV;
+
+	/* monitor_survey_detail=N なら、ロックも取らずに空を返す */
+	if (!READ_ONCE(rtw89_monitor_survey_detail))
+		return 0;
+
+	rtwdev = hw->priv;
+	wiphy_lock(hw->wiphy);
+	len = rtw89_phy_mon_survey_show(rtwdev, buf);
+	wiphy_unlock(hw->wiphy);
+
+	return len;
+}
+static DEVICE_ATTR_RO(monitor_survey);
+
 int rtw89_core_register(struct rtw89_dev *rtwdev)
 {
 	int ret;
@@ -6742,12 +6975,19 @@ int rtw89_core_register(struct rtw89_dev *rtwdev)
 	rtw89_phy_dm_init_data(rtwdev);
 	rtw89_debugfs_init(rtwdev);
 
+	/* WiFiPulsePeek: 作れなくても受信は続けられるので、警告だけにする */
+	if (device_create_file(rtwdev->dev, &dev_attr_monitor_survey))
+		rtw89_warn(rtwdev, "failed to create monitor_survey in sysfs\n");
+
 	return 0;
 }
 EXPORT_SYMBOL(rtw89_core_register);
 
 void rtw89_core_unregister(struct rtw89_dev *rtwdev)
 {
+	/* WiFiPulsePeek: wiphy のロックを持たずに消す。作れていなくてもよい */
+	device_remove_file(rtwdev->dev, &dev_attr_monitor_survey);
+
 	rtw89_core_unregister_hw(rtwdev);
 
 	rtw89_debugfs_deinit(rtwdev);
@@ -6790,8 +7030,9 @@ struct rtw89_dev *rtw89_alloc_ieee80211_hw(struct device *device,
 		ops->cancel_remain_on_channel = NULL;
 	}
 
-	if (!chip->support_noise)
-		ops->get_survey = NULL;
+	/* WiFiPulsePeek: noise に対応しないチップでも、モニタ IF だけのときの survey を
+	 * 返すために get_survey を残す。それ以外のときは rtw89_ops_get_survey が項目を返さない。
+	 */
 
 	driver_data_size = sizeof(struct rtw89_dev) + bus_data_size;
 	hw = ieee80211_alloc_hw(driver_data_size, ops);

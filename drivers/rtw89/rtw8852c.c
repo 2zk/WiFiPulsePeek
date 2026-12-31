@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /* Copyright(c) 2019-2022  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #include "chan.h"
 #include "coex.h"
@@ -163,6 +166,39 @@ static const struct rtw89_page_regs rtw8852c_page_regs = {
 
 static const struct rtw89_reg_def rtw8852c_dcfo_comp = {
 	R_DCFO_COMP_S0_V1, B_DCFO_COMP_S0_V1_MSK
+};
+
+/* WiFiPulsePeek: NHM のしきい値と結果のレジスタ。8852A と同じ AX 世代の
+ * 共通のレジスタを使う。モニタ IF だけのときの survey の noise だけが使い、
+ * support_noise は false のまま（upstream の scan の経路は動かさない）。
+ */
+static const struct rtw89_reg_def rtw8852c_nhm_th[RTW89_NHM_TH_NUM] = {
+	{R_NHM_CFG, B_NHM_TH0_MSK},
+	{R_NHM_TH1, B_NHM_TH1_MSK},
+	{R_NHM_TH1, B_NHM_TH2_MSK},
+	{R_NHM_TH1, B_NHM_TH3_MSK},
+	{R_NHM_TH1, B_NHM_TH4_MSK},
+	{R_NHM_TH5, B_NHM_TH5_MSK},
+	{R_NHM_TH5, B_NHM_TH6_MSK},
+	{R_NHM_TH5, B_NHM_TH7_MSK},
+	{R_NHM_TH5, B_NHM_TH8_MSK},
+	{R_NHM_TH9, B_NHM_TH9_MSK},
+	{R_NHM_TH9, B_NHM_TH10_MSK},
+};
+
+static const struct rtw89_reg_def rtw8852c_nhm_rpt[RTW89_NHM_RPT_NUM] = {
+	{R_NHM_CNT0, B_NHM_CNT0_MSK},
+	{R_NHM_CNT0, B_NHM_CNT1_MSK},
+	{R_NHM_CNT2, B_NHM_CNT2_MSK},
+	{R_NHM_CNT2, B_NHM_CNT3_MSK},
+	{R_NHM_CNT4, B_NHM_CNT4_MSK},
+	{R_NHM_CNT4, B_NHM_CNT5_MSK},
+	{R_NHM_CNT6, B_NHM_CNT6_MSK},
+	{R_NHM_CNT6, B_NHM_CNT7_MSK},
+	{R_NHM_CNT8, B_NHM_CNT8_MSK},
+	{R_NHM_CNT8, B_NHM_CNT9_MSK},
+	{R_NHM_CNT10, B_NHM_CNT10_MSK},
+	{R_NHM_CNT10, B_NHM_CNT11_MSK},
 };
 
 static const struct rtw89_imr_info rtw8852c_imr_info = {
@@ -1944,16 +1980,22 @@ static void rtw8852c_rfk_channel(struct rtw89_dev *rtwdev,
 {
 	enum rtw89_chanctx_idx chanctx_idx = rtwvif_link->chanctx_idx;
 	enum rtw89_phy_idx phy_idx = rtwvif_link->phy_idx;
+	bool rx_only = rtw89_core_monitor_rx_only(rtwdev);
 
 	rtw8852c_mcc_get_ch_info(rtwdev, phy_idx);
 	rtw89_btc_ntfy_conn_rfk(rtwdev, true);
 
 	rtw8852c_rx_dck(rtwdev, phy_idx, false);
 	rtw8852c_iqk(rtwdev, phy_idx, chanctx_idx);
-	rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
-	rtw8852c_tssi(rtwdev, phy_idx, chanctx_idx);
-	rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
-	rtw8852c_dpk(rtwdev, phy_idx, chanctx_idx);
+	/* WiFiPulsePeek: モニタ IF だけのときは送信しないので、送信のための較正（TSSI、DPK）と
+	 * その前の BT 共存の待ちを省く（docs/design.md「ドライバの改修」の例外）。送信の値は変えない。
+	 */
+	if (!rx_only) {
+		rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
+		rtw8852c_tssi(rtwdev, phy_idx, chanctx_idx);
+		rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
+		rtw8852c_dpk(rtwdev, phy_idx, chanctx_idx);
+	}
 
 	rtw89_btc_ntfy_conn_rfk(rtwdev, false);
 	rtw89_fw_h2c_rf_ntfy_mcc(rtwdev);
@@ -3230,8 +3272,8 @@ const struct rtw89_chip_info rtw8852c_chip_info = {
 	.cfo_hw_comp            = false,
 	.dcfo_comp		= &rtw8852c_dcfo_comp,
 	.dcfo_comp_sft		= 12,
-	.nhm_report		= NULL,
-	.nhm_th			= NULL,
+	.nhm_report		= &rtw8852c_nhm_rpt,	/* WiFiPulsePeek */
+	.nhm_th			= &rtw8852c_nhm_th,	/* WiFiPulsePeek */
 	.imr_info		= &rtw8852c_imr_info,
 	.imr_dmac_table		= NULL,
 	.imr_cmac_table		= NULL,

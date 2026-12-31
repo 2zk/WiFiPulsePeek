@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #include "cam.h"
 #include "chan.h"
@@ -168,6 +171,7 @@ static int rtw89_ops_add_interface(struct ieee80211_hw *hw,
 {
 	struct rtw89_dev *rtwdev = hw->priv;
 	struct rtw89_vif *rtwvif = vif_to_rtwvif(vif);
+	struct rtw89_vif *prev_mon;	/* WiFiPulsePeek */
 	struct rtw89_vif_link *rtwvif_link;
 	u8 mac_id, port;
 	int ret = 0;
@@ -221,8 +225,20 @@ static int rtw89_ops_add_interface(struct ieee80211_hw *hw,
 	if (ret)
 		goto unset_link;
 
+	/* WiFiPulsePeek: 足す前にモニタ IF だけだったなら、そのモニタ IF を控える */
+	prev_mon = rtwdev->mon_only ? rtwdev->pure_monitor_mode_vif : NULL;
+
 	rtwdev->pure_monitor_mode_vif = vif->type == NL80211_IFTYPE_MONITOR ?
 					rtwvif : NULL;
+	/* WiFiPulsePeek: モニタ IF だけかを更新し、そうでなくなったら survey を止める。
+	 * 受信用の較正で済ませていたチャンネルは、標準と同じ較正をやり直す。
+	 */
+	rtw89_core_update_monitor_only(rtwdev);
+	if (!rtwdev->mon_only) {
+		rtw89_phy_mon_survey_stop(rtwdev);
+		if (prev_mon)
+			rtw89_core_monitor_rfk_restore(rtwdev, prev_mon);
+	}
 	rtw89_recalc_lps(rtwdev);
 	return 0;
 
@@ -271,6 +287,9 @@ bottom:
 	rtw89_release_mac_id(rtwdev, macid);
 
 	rtwdev->pure_monitor_mode_vif = NULL;
+	/* WiFiPulsePeek: survey を止め、モニタ IF だけかを更新する */
+	rtw89_phy_mon_survey_stop(rtwdev);
+	rtw89_core_update_monitor_only(rtwdev);
 
 	rtw89_recalc_lps(rtwdev);
 	rtw89_enter_ips_by_hwflags(rtwdev);
@@ -1868,6 +1887,7 @@ static int rtw89_ops_suspend(struct ieee80211_hw *hw,
 	lockdep_assert_wiphy(hw->wiphy);
 
 	set_bit(RTW89_FLAG_FORBIDDEN_TRACK_WORK, rtwdev->flags);
+	rtw89_phy_mon_survey_stop(rtwdev);	/* WiFiPulsePeek */
 	wiphy_delayed_work_cancel(hw->wiphy, &rtwdev->track_work);
 	wiphy_delayed_work_cancel(hw->wiphy, &rtwdev->track_ps_work);
 
@@ -1937,12 +1957,47 @@ static int rtw89_ops_get_survey(struct ieee80211_hw *hw, int idx,
 	struct rtw89_bb_ctx *bb;
 
 	if (idx == 0) {
+		struct rtw89_mon_survey *s = &rtwdev->mon_survey;
+
+		/* WiFiPulsePeek: モニタ IF だけのときは、今のチャンネルの時間の累計を返す。
+		 * NHM で雑音レベルを測れていれば noise も付ける。
+		 */
+		if (s->running && s->channel) {
+			s8 noise;
+
+			survey->channel = s->channel;
+			survey->filled = SURVEY_INFO_IN_USE |
+					 SURVEY_INFO_TIME | SURVEY_INFO_TIME_BUSY |
+					 SURVEY_INFO_TIME_RX | SURVEY_INFO_TIME_TX;
+			survey->time = div_u64(s->active_us, 1000);
+			survey->time_busy = div_u64(s->busy_us, 1000);
+			survey->time_rx = div_u64(s->rx_us, 1000);
+			survey->time_tx = div_u64(s->tx_us, 1000);
+
+			if (rtw89_phy_mon_survey_noise(rtwdev, &noise)) {
+				survey->filled |= SURVEY_INFO_NOISE_DBM;
+				survey->noise = noise;
+			}
+
+			return 0;
+		}
+
+		/* WiFiPulsePeek: upstream では noise に対応しないチップに get_survey がない。
+		 * 測っていないときは項目を返さず、upstream と同じく空にする。
+		 */
+		if (!rtwdev->chip->support_noise)
+			return -ENOENT;
+
 		survey->channel = conf->chandef.chan;
 		survey->filled = SURVEY_INFO_NOISE_DBM;
 		survey->noise = RTW89_NOISE_DEFAULT;
 
 		return 0;
 	}
+
+	/* WiFiPulsePeek: noise に対応しないチップでは、2つ目以降の項目はない */
+	if (!rtwdev->chip->support_noise)
+		return -ENOENT;
 
 	rtw89_for_each_active_bb(rtwdev, bb) {
 		struct rtw89_env_monitor_info *env = &bb->env_monitor;

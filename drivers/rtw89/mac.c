@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #include "cam.h"
 #include "chan.h"
@@ -6151,10 +6154,20 @@ error:
 	return false;
 }
 
+/* WiFiPulsePeek: モニタ IF だけのときは、FCS 不良の PPDU にも PPDU 状態（信号強度など）を
+ * 報告させる。B_AX_PPDU_STAT_RPT_CRC32 を立てると、CRC の正しい PPDU だけが報告される。
+ * N にすると標準と同じに戻る。実行中に変えたときは、次のチャンネルの設定から効く。
+ */
+static bool rtw89_monitor_bad_fcs_sts = true;
+module_param_named(monitor_bad_fcs_sts, rtw89_monitor_bad_fcs_sts, bool, 0644);
+MODULE_PARM_DESC(monitor_bad_fcs_sts,
+		 "Set N to report PPDU status only for PPDUs with good FCS in monitor mode (WiFiPulsePeek)");
+
 static
 int rtw89_mac_cfg_ppdu_status_ax(struct rtw89_dev *rtwdev, u8 mac_idx, bool enable)
 {
 	u32 reg = rtw89_mac_reg_by_idx(rtwdev, R_AX_PPDU_STAT, mac_idx);
+	u32 crc32 = B_AX_PPDU_STAT_RPT_CRC32;
 	int ret;
 
 	ret = rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL);
@@ -6166,10 +6179,14 @@ int rtw89_mac_cfg_ppdu_status_ax(struct rtw89_dev *rtwdev, u8 mac_idx, bool enab
 		return 0;
 	}
 
+	/* WiFiPulsePeek: モニタ IF だけのときは CRC で絞らない */
+	if (READ_ONCE(rtw89_monitor_bad_fcs_sts) && READ_ONCE(rtwdev->mon_only))
+		crc32 = 0;
+
 	rtw89_write32(rtwdev, reg, B_AX_PPDU_STAT_RPT_EN |
 				   B_AX_APP_MAC_INFO_RPT |
 				   B_AX_APP_PLCP_HDR_RPT |
-				   B_AX_PPDU_STAT_RPT_CRC32);
+				   crc32);
 	rtw89_write32_mask(rtwdev, R_AX_HW_RPT_FWD, B_AX_FWD_PPDU_STAT_MASK,
 			   RTW89_PRPT_DEST_HOST);
 

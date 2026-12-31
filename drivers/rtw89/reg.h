@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #ifndef __RTW89_REG_H__
 #define __RTW89_REG_H__
@@ -8967,6 +8970,15 @@
 #define B_IFS_T3_HIS_MSK GENMASK(23, 16)
 #define B_IFS_T2_HIS_MSK GENMASK(15, 8)
 #define B_IFS_T1_HIS_MSK GENMASK(7, 0)
+/* WiFiPulsePeek: 8852C の IFS-CLM の区間ごとの回数。Realtek のドライバの halbb の
+ * 8852C の表（IFS_T1_HIS_A2 など）による。16 ビットずつ
+ */
+#define R_IFS_T1_HIS_8852C 0x1B50
+#define B_IFS_T2_HIS_8852C GENMASK(31, 16)
+#define B_IFS_T1_HIS_8852C GENMASK(15, 0)
+#define R_IFS_T3_HIS_8852C 0x1B54
+#define B_IFS_T4_HIS_8852C GENMASK(31, 16)
+#define B_IFS_T3_HIS_8852C GENMASK(15, 0)
 #define R_IFS_AVG_L 0x1ADC
 #define R_IFS_AVG_L_V1 0x0EDC
 #define B_IFS_T2_AVG_MSK GENMASK(31, 16)

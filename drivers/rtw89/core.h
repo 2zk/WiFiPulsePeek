@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /* Copyright(c) 2019-2020  Realtek Corporation
  */
+/* Modified in 2026-12 by Ryota TSUZUKI for WiFiPulsePeek (receive-only monitoring).
+ * The changes are marked with "WiFiPulsePeek" and listed in drivers/README.md.
+ */
 
 #ifndef __RTW89_CORE_H__
 #define __RTW89_CORE_H__
@@ -61,8 +64,13 @@ extern const struct ieee80211_ops rtw89_ops;
 	 ALIGN(struct_size((struct ieee80211_radiotap_eht *)0, user_info, 1), 4) + \
 	 sizeof(struct ieee80211_radiotap_tlv) + \
 	 ALIGN(sizeof(struct ieee80211_radiotap_eht_usig), 4))
+/* WiFiPulsePeek: 受信の品質（SNR、EVM）の vendor namespace の TLV */
+#define RTW89_RADIOTAP_ROOM_RXQ \
+	ALIGN(sizeof(struct ieee80211_radiotap_vendor_tlv) + RTW89_RXQ_DATA_LEN, 4)
+#define RTW89_RXQ_DATA_LEN 4
 #define RTW89_RADIOTAP_ROOM \
-	ALIGN(max(RTW89_RADIOTAP_ROOM_HE, RTW89_RADIOTAP_ROOM_EHT), 64)
+	ALIGN(max(RTW89_RADIOTAP_ROOM_HE, RTW89_RADIOTAP_ROOM_EHT) + \
+	      RTW89_RADIOTAP_ROOM_RXQ, 64)
 
 #define RTW89_HTC_MASK_VARIANT GENMASK(1, 0)
 #define RTW89_HTC_VARIANT_HE 3
@@ -852,6 +860,17 @@ struct rtw89_rx_phy_ppdu {
 		u8 evm_max;
 		u8 evm_min;
 	} ofdm;
+	/* WiFiPulsePeek: モニタ IF だけのときに、自分宛てでないフレームでも読む IE01 の
+	 * SNR と EVM。ofdm とは分け、接続先の統計や CFO の追従には使わない。
+	 * match は、いま渡しているフレームがこの PPDU 状態と対応したか
+	 */
+	struct {
+		bool has;
+		bool match;
+		u8 avg_snr;
+		u8 evm_max;
+		u8 evm_min;
+	} mon_rxq;
 	bool has_data;
 	bool has_bcn;
 	bool ldpc;
@@ -5725,6 +5744,48 @@ struct rtw89_env_monitor_info {
 	struct list_head nhm_rpt_list;
 };
 
+/* WiFiPulsePeek: モニタ IF だけのときに survey で返す、今のチャンネルの時間の累計。
+ * チャンネルを設定するたびに 0 に戻し、IFS-CLM の窓ごとに足していく。単位は us。
+ */
+struct rtw89_mon_survey {
+	bool running;
+	struct ieee80211_channel *channel;
+	u64 active_us;
+	u64 busy_us;
+	u64 rx_us;
+	u64 tx_us;
+	u32 windows;
+	u32 misses;
+	u8 pending_misses;
+	u16 period;	/* 今の窓の長さ（unit 単位） */
+	u8 unit_idx;	/* 今の窓の単位（RTW89_CCX_*_US） */
+	/* WiFiPulsePeek: 雑音レベル。この dwell で NHM を測っているか、
+	 * 窓ごとの NHM の分布の累計、使えた窓と完了していなかった窓の数。
+	 * 累計は同じチャンネルに長くいても（1 秒に約 24 万）あふれないよう u64 にする。
+	 */
+	bool nhm;
+	u64 nhm_hist[RTW89_NHM_RPT_NUM];
+	u32 nhm_windows;
+	u32 nhm_misses;
+	/* WiFiPulsePeek: 2.4GHz のしきい値の表を使っているか。使っているときは、
+	 * −62 dBm 以上の数（nhm_hist の −75 dBm 以上の区間の内数）も足す。
+	 */
+	bool nhm_2ghz;
+	u64 nhm_over_62;
+	/* WiFiPulsePeek: busy の内訳と空き時間（IFS）の分布。窓ごとの IFS-CLM の値を
+	 * 頭打ちにせずに足す（us）。ifs_count は区間ごとの空き時間の回数。sysfs の
+	 * monitor_survey で読む。
+	 */
+	u64 cck_rx_us;
+	u64 ofdm_rx_us;
+	u64 cck_fa_us;
+	u64 ofdm_fa_us;
+	u64 edcca_us;
+	u64 ifs_count[RTW89_IFS_CLM_NUM];
+	u64 ifs_total;		/* 空き時間の総数（区間によらない） */
+	u32 ifs_saturated;	/* どこかの区間の回数が欄の上限に達した窓の数 */
+};
+
 enum rtw89_ser_rcvy_step {
 	RTW89_SER_DRV_STOP_TX,
 	RTW89_SER_DRV_STOP_RX,
@@ -6240,6 +6301,18 @@ struct rtw89_dev {
 	struct wiphy_delayed_work mcc_prepare_done_work;
 	struct delayed_work forbid_ba_work;
 	struct wiphy_delayed_work antdiv_work;
+	/* WiFiPulsePeek: vif がモニタ IF ひとつだけか。add/remove_interface で wiphy の
+	 * ロックを持って更新し、受信の経路では READ_ONCE で読む。
+	 */
+	bool mon_only;
+	/* WiFiPulsePeek: 最後のチャンネルの較正を、モニタ IF だけのときの受信用の較正
+	 * で済ませたか。モニタ以外の IF を足したときに較正をやり直すために使う。
+	 * wiphy のロックを持って読み書きする。
+	 */
+	bool rfk_rx_only;
+	/* WiFiPulsePeek: モニタ IF だけのときの survey */
+	struct rtw89_mon_survey mon_survey;
+	struct wiphy_delayed_work mon_survey_work;
 	struct rtw89_ppdu_sts_info ppdu_sts;
 	u8 total_sta_assoc;
 	bool scanning;
@@ -7764,6 +7837,11 @@ void rtw89_sta_unset_link(struct rtw89_sta *rtwsta, unsigned int link_id);
 void rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev);
 void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
 			    struct rtw89_vif_link *rtwvif_link);
+bool rtw89_core_monitor_only(struct rtw89_dev *rtwdev);
+bool rtw89_core_monitor_rx_only(struct rtw89_dev *rtwdev);
+void rtw89_core_update_monitor_only(struct rtw89_dev *rtwdev);
+void rtw89_core_monitor_rfk_restore(struct rtw89_dev *rtwdev,
+				    struct rtw89_vif *mon);
 const struct rtw89_6ghz_span *
 rtw89_get_6ghz_span(struct rtw89_dev *rtwdev, u32 center_freq);
 void rtw89_get_default_chandef(struct cfg80211_chan_def *chandef);
