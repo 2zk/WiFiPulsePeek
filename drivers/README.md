@@ -18,9 +18,16 @@ TP-Link Archer TXE70UH/A（RTL8852CU）のドライバ rtw89 を、受信専用�
 
 ## 対応するカーネル
 
-**Ubuntu 26.04 の `7.0.0-48` だけ**です（元のソースのタグは [KERNEL_TAG](KERNEL_TAG)）。ほかの版では `build-rtw89.sh` が止まります。版が違ってもビルドが通ることがありますが、カーネルの中の決まりが変わっていると、読み込んだときに止まるおそれがあるためです。
+Ubuntu 26.04 の次の版だけです（[KERNEL_TAG](KERNEL_TAG)）。
 
-カーネルが更新されると、改修版は使われず、標準のドライバで動き続けます。新しい版に対応したリリースが出たら、もう一度「入れる」の手順を行ってください。
+| カーネル | 確認したこと |
+| --- | --- |
+| `7.0.0-48` | ビルドと、実機での動作 |
+| `7.0.0-56` | ビルドだけ。元の rtw89 のソースは `7.0.0-48` と同じ |
+
+ほかの版では `build-rtw89.sh` が止まります。版が違ってもビルドが通ることがありますが、カーネルの中の決まりが変わっていると、読み込んだときに止まるおそれがあるためです。
+
+カーネルが更新されると、改修版は使われず、標準のドライバで動き続けます。新しい版に対応したリリースが出たら、もう一度「入れる」の手順を行ってください。対応している版なら、再起動の前に `KVER=<新しい版> sh drivers/scripts/build-rtw89.sh` でビルドして置いておくと、再起動の後も改修版で動きます（新しい版の `linux-headers` が要ります）。
 
 ## ライセンス
 
@@ -130,7 +137,7 @@ sudo systemctl stop wpp-sensor.service && sudo sh /opt/wifipulsepeek/rtw89/bin/r
 | 項目 | 値 |
 | --- | --- |
 | リポジトリ | `https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/resolute` |
-| タグ | `Ubuntu-7.0.0-48.48`（commit `4677aea1eed99640ebca409887bb9ce7871ffe06`、カーネル 7.0.14） |
+| タグ | `Ubuntu-7.0.0-48.48`（commit `4677aea1eed99640ebca409887bb9ce7871ffe06`、カーネル 7.0.14）。`Ubuntu-7.0.0-56.56`（commit `c7e953e0f34830fa9d7cef33643a7ce68eed4c8c`、カーネル 7.0.14）でも、このディレクトリの中身は同じ |
 | ディレクトリ | `drivers/net/wireless/realtek/rtw89/`（98 ファイル） |
 
 このリポジトリの最初のコミットが無改修の取り込みで、次のコミットが改修です。改修のすべては次で見られます。
@@ -143,7 +150,7 @@ git diff $(git rev-list --max-parents=0 HEAD) -- drivers/rtw89
 
 1. 今の改修を差分にしておきます: `git diff <前の取り込みのコミット> -- drivers/rtw89 > /tmp/rtw89.patch`
 2. 使うカーネルと同じ版のタグを取り込みます。`KERNEL_TAG` も書き換わります: `drivers/scripts/import-rtw89.sh <リポジトリの外の空のディレクトリ> Ubuntu-<版>`
-3. 取り込みだけをコミットします。
+3. `drivers/rtw89` が前の取り込みと同じ（`git diff <前の取り込みのコミット> -- drivers/rtw89` が空）なら、`git checkout -- drivers` で戻し、`KERNEL_TAG` に新しいタグの行を足すだけにします。mac80211 と cfg80211 の変更が影響しないことを確かめ、ビルドして実機で試します。違うときは、取り込みだけをコミットして次へ進みます。
 4. 改修を当てます: `git apply -3 /tmp/rtw89.patch`
 5. 差分が前と同じことを確かめてからコミットし、実機で確かめます。
 

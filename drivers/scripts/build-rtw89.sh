@@ -2,7 +2,7 @@
 # rtw89 を out-of-tree でビルドする。使うホストで、一般ユーザーで実行する。
 # 実行中のカーネルのヘッダ（/lib/modules/$(uname -r)/build）を使う。
 # KVER を指定すると、そのカーネル向けにビルドする（入ったが、まだ再起動していない新しいカーネルなど）。
-# カーネルの版が元のソース（drivers/KERNEL_TAG）と違えば止まる。版が違ってもビルドが通ることがあり、
+# カーネルの版が、対応する版（drivers/KERNEL_TAG。1行に1つ）のどれとも違えば止まる。版が違ってもビルドが通ることがあり、
 # そのまま読み込むとカーネルが止まるおそれがあるため。承知のうえで試すときは WPP_ALLOW_OTHER_KERNEL=1 を付ける。
 # 何もインストールしない（/lib/modules には置かない）。
 #
@@ -26,19 +26,20 @@ case $(basename "$build") in
     *) echo "ビルド先の名前は wpp-rtw89 で始めてください: $build" >&2; exit 2 ;;
 esac
 # Ubuntu-7.0.0-48.48 のタグなら、7.0.0-48-generic などのカーネルに合う
-tag=$(cat "$here/../KERNEL_TAG")
-abi=${tag#Ubuntu-}
-abi=${abi%.*}
-case $kver in
-    "$abi"-*) ;;
-    *)
-        if [ "${WPP_ALLOW_OTHER_KERNEL:-}" != 1 ]; then
-            echo "カーネル $kver は、元のソース（${tag}）と版が違うのでビルドしません。標準の rtw89 で使ってください（drivers/README.md「対応するカーネル」）" >&2
-            exit 1
-        fi
-        echo "警告: カーネル $kver は、元のソース（${tag}）と版が違います" >&2
-        ;;
-esac
+supported=
+for tag in $(cat "$here/../KERNEL_TAG"); do
+    abi=${tag#Ubuntu-}
+    abi=${abi%.*}
+    case $kver in "$abi"-*) supported=1 ;; esac
+done
+if [ -z "$supported" ]; then
+    tags=$(paste -sd' ' "$here/../KERNEL_TAG")
+    if [ "${WPP_ALLOW_OTHER_KERNEL:-}" != 1 ]; then
+        echo "カーネル $kver は、対応する版（${tags}）と版が違うのでビルドしません。標準の rtw89 で使ってください（drivers/README.md「対応するカーネル」）" >&2
+        exit 1
+    fi
+    echo "警告: カーネル $kver は、対応する版（${tags}）と版が違います" >&2
+fi
 
 if [ ! -f "$kdir/Module.symvers" ]; then
     echo "カーネル $kver のヘッダがありません: $kdir" >&2
@@ -61,7 +62,7 @@ make -C "$kdir" M="$build" -j"$(nproc)" \
     modules
 
 # 対象のカーネルの標準のモジュールと比べる。
-# 改修なしなら srcversion（ソースのハッシュ）が標準と一致する。
+# srcversion は、改修していないソースからビルドしても標準と違うことがある（表示するだけで、止めない）。
 status=0
 for m in rtw89_core rtw89_usb rtw89_8852c rtw89_8852cu; do
     ko=$build/$m.ko

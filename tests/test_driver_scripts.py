@@ -256,7 +256,7 @@ class InstallTest(DriverScriptTestCase):
 class BuildTest(DriverScriptTestCase):
     def test_other_kernel_is_rejected_before_build(self) -> None:
         build = self.root / "wpp-rtw89-x"
-        for kver in ("6.8.0-48-generic", "7.0.0-49-generic", "7.0.0-480-generic"):
+        for kver in ("6.8.0-48-generic", "7.0.0-49-generic", "7.0.0-480-generic", "7.0.0-5-generic", "7.0.0-57-generic"):
             with self.subTest(kver=kver):
                 result = self.run_script("build-rtw89.sh", str(build), env={"KVER": kver})
                 self.assertNotEqual(result.returncode, 0)
@@ -265,10 +265,12 @@ class BuildTest(DriverScriptTestCase):
 
     def test_matching_kernel_passes_the_version_check(self) -> None:
         # 版の確認を通り、次のヘッダの確認で止まる（この名前のカーネルはない）
-        result = self.run_script("build-rtw89.sh", str(self.root / "wpp-rtw89-x"), env={"KVER": "7.0.0-48-none"})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("版が違", result.stderr)
-        self.assertIn("ヘッダがありません", result.stderr)
+        for kver in ("7.0.0-48-none", "7.0.0-56-none"):
+            with self.subTest(kver=kver):
+                result = self.run_script("build-rtw89.sh", str(self.root / "wpp-rtw89-x"), env={"KVER": kver})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("版が違", result.stderr)
+                self.assertIn("ヘッダがありません", result.stderr)
 
 
 class BootLoadTest(DriverScriptTestCase):
