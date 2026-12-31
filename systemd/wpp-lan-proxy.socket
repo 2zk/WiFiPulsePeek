@@ -1,0 +1,13 @@
+# 画面を LAN に HTTP（80 番）で出す。serve は loopback のままにし、
+# wpp-lan-proxy.service が 127.0.0.1:8081 へ中継する。LAN に見せるときだけ手で入れる
+# （install.sh は入れない）。認証も暗号化もない。docs/operations.md
+[Unit]
+Description=WiFiPulsePeek serve を LAN に出す（80 番）
+Documentation=https://github.com/2zk/WiFiPulsePeek/blob/main/docs/operations.md
+
+[Socket]
+# IPv4 と IPv6 のすべてのアドレス
+ListenStream=80
+
+[Install]
+WantedBy=sockets.target

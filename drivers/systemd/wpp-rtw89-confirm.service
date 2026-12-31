@@ -1,0 +1,9 @@
+# 改修版に入れ替えてから時間がたっても動いていれば、試行中の印を消す（drivers/README.md）
+[Unit]
+Description=WiFiPulsePeek: 改修版の rtw89 が動き続けていることを確かめる
+Documentation=https://github.com/2zk/WiFiPulsePeek/blob/main/drivers/README.md
+After=wpp-rtw89.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/wifipulsepeek/rtw89/bin/boot-rtw89.sh confirm

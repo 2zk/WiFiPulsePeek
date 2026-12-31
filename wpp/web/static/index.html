@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WiFiPulsePeek</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>WiFi Pulse Peek</h1>
+  <div id="sensor-state" class="sensor-state" aria-label="sensor の状態" hidden>
+    <span id="sensor-observing" class="state-pill"></span>
+    <span id="sensor-heartbeat"></span>
+    <span id="sensor-cycle"></span>
+    <span id="sensor-nic"></span>
+  </div>
+  <p id="refresh-state" class="refresh-state" role="status" aria-live="polite">読み込み中…</p>
+  <a class="help-link" href="/help.html">使い方</a>
+  <nav class="tabs" aria-label="画面の切替">
+    <button type="button" data-view="heatmap" title="チャンネルごとの値の移り変わりを、時間を横にして色で見る">
+      <svg class="tab-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
+        <rect x="1" y="1" width="4" height="4" rx="1" opacity="0.35"/><rect x="6" y="1" width="4" height="4" rx="1"/><rect x="11" y="1" width="4" height="4" rx="1" opacity="0.6"/>
+        <rect x="1" y="6" width="4" height="4" rx="1" opacity="0.8"/><rect x="6" y="6" width="4" height="4" rx="1" opacity="0.35"/><rect x="11" y="6" width="4" height="4" rx="1"/>
+        <rect x="1" y="11" width="4" height="4" rx="1"/><rect x="6" y="11" width="4" height="4" rx="1" opacity="0.6"/><rect x="11" y="11" width="4" height="4" rx="1" opacity="0.35"/>
+      </svg>
+      <span class="tab-label">ヒートマップ</span><span class="tab-sub">時間の推移</span>
+    </button>
+    <button type="button" data-view="current" title="直近 5 分の値を、チャンネルごとに棒で並べて比べる">
+      <svg class="tab-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
+        <rect x="1" y="7" width="3" height="8" rx="1"/><rect x="5" y="3" width="3" height="12" rx="1"/><rect x="9" y="9" width="3" height="6" rx="1"/><rect x="13" y="5" width="2" height="10" rx="1"/>
+      </svg>
+      <span class="tab-label">直近5分</span><span class="tab-sub">チャンネル比較</span>
+    </button>
+  </nav>
+</header>
+<main>
+  <section class="controls" aria-label="表示の切替">
+    <div class="metric" id="metric-control">
+      <label class="metric">指標
+        <select id="metric"></select>
+      </label>
+      <a id="metric-help" class="help-link" href="/help.html#metrics">この指標の説明</a>
+    </div>
+    <div class="segmented" id="range-control" role="group" aria-label="期間">
+      <button type="button" data-range="24h">24時間</button>
+      <button type="button" data-range="7d">7日</button>
+      <button type="button" data-range="30d">30日</button>
+    </div>
+    <div class="nav" id="nav-control" role="group" aria-label="表示する時間">
+      <button type="button" id="prev" title="ひとつ前の期間">◀ 前</button>
+      <input type="date" id="date" aria-label="日付を指定（24時間を表示）">
+      <button type="button" id="next" title="ひとつ後の期間">次 ▶</button>
+      <button type="button" id="latest">最新</button>
+    </div>
+  </section>
+
+  <div id="views">
+    <section id="view-heatmap" aria-label="ヒートマップ" hidden>
+      <p id="range-text" class="range-text"></p>
+      <div class="legend" aria-label="凡例">
+        <span class="legend-scale">
+          <span id="scale-min" class="legend-tick"></span>
+          <span id="scale-bar" class="legend-bar"></span>
+          <span id="scale-max" class="legend-tick"></span>
+        </span>
+        <span class="legend-item"><span class="swatch swatch-no-value"></span>値なし（受信したが値を出せない）</span>
+        <span class="legend-item"><span class="swatch swatch-missing"></span>欠測（受信していない）</span>
+        <span class="legend-item"><span class="swatch swatch-event"></span>イベント</span>
+        <span class="legend-item"><span class="swatch swatch-coverage"></span>観測率（上の帯）</span>
+      </div>
+      <p id="metric-note" class="metric-note"></p>
+      <div id="bands"></div>
+    </section>
+
+    <section id="view-current" aria-label="直近5分" hidden>
+      <p id="current-text" class="range-text"></p>
+      <div class="legend" aria-label="凡例">
+        <span class="legend-item"><span class="swatch swatch-bar"></span>値</span>
+        <span class="legend-item"><span class="swatch swatch-no-value"></span>値なし（受信したが値を出せない）</span>
+        <span class="legend-item"><span class="swatch swatch-missing"></span>未受信（直近に受信していない）</span>
+        <span class="legend-item"><span class="swatch swatch-stale"></span>古い（sensor が止まっている可能性）</span>
+      </div>
+      <p class="metric-note">BSS（主）はそのチャンネルを主チャンネルにしている BSS の数、BSS（重なり）は帯域幅がそのチャンネルにかかる BSS の数（濃いほど多い）。巡回率は、直近に受信できた回数を 1巡の長さから見込む回数で割ったもの。チャンネル番号を押すと詳細を開く。</p>
+      <div id="current-bands"></div>
+    </section>
+
+    <section id="view-channel" aria-label="チャンネル詳細" hidden>
+      <h2 id="channel-title" class="page-title"></h2>
+      <p id="channel-text" class="range-text"></p>
+      <div class="legend" aria-label="凡例">
+        <span class="legend-item"><span class="swatch swatch-line"></span>値</span>
+        <span class="legend-item"><span class="swatch swatch-no-value"></span>値なし</span>
+        <span class="legend-item"><span class="swatch swatch-missing"></span>欠測</span>
+        <span class="legend-item"><span class="swatch swatch-event"></span>イベント</span>
+      </div>
+      <div id="charts" class="charts"></div>
+      <p id="charts-empty" class="metric-note" hidden></p>
+      <ul id="channel-events" class="event-list" hidden></ul>
+      <section class="band rssi-card">
+        <h3>RSSI の分布（dBm）</h3>
+        <p id="rssi-text" class="metric-note"></p>
+        <div id="rssi-legend" class="legend" aria-label="凡例" hidden>
+          <span class="legend-item"><span class="swatch swatch-bar"></span>それ以外（FCS が正常、または未確認）</span>
+          <span class="legend-item"><span class="swatch swatch-bar-bad"></span>壊れたフレーム（FCS 不良）</span>
+        </div>
+        <div id="rssi" class="rssi"></div>
+      </section>
+      <section class="band rssi-card">
+        <h3>SNR の分布（dB）</h3>
+        <p id="snr-text" class="metric-note"></p>
+        <div id="snr-legend" class="legend" aria-label="凡例" hidden>
+          <span class="legend-item"><span class="swatch swatch-bar"></span>それ以外（FCS が正常、または未確認）</span>
+          <span class="legend-item"><span class="swatch swatch-bar-bad"></span>壊れたフレーム（FCS 不良）</span>
+        </div>
+        <div id="snr" class="rssi"></div>
+      </section>
+      <section class="band rssi-card">
+        <h3>空き時間の長さの分布（us）</h3>
+        <p id="ifs-text" class="metric-note"></p>
+        <div id="ifs" class="rssi"></div>
+      </section>
+      <section class="band rssi-card">
+        <h3>空き時間の電波の強さの分布（dBm）</h3>
+        <p id="nhm-text" class="metric-note"></p>
+        <div id="nhm" class="rssi"></div>
+      </section>
+    </section>
+  </div>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+</main>
+</body>
+</html>

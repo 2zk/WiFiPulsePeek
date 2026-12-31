@@ -1,0 +1,48 @@
+# WiFiPulsePeek の serve（読み取り専用の API と UI、127.0.0.1:8081）。docs/operations.md
+[Unit]
+Description=WiFiPulsePeek serve
+Documentation=https://github.com/2zk/WiFiPulsePeek/blob/main/docs/operations.md
+After=wpp-sensor.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=wpp-serve
+Group=wpp-serve
+# DB を読むためだけに wpp-data に入れる。接続は読み取り専用（mode=ro、query_only）
+SupplementaryGroups=wpp-data
+WorkingDirectory=/opt/wifipulsepeek/current
+ExecStart=/usr/bin/python3 -B -m wpp serve --config /etc/wifipulsepeek/config.toml
+Restart=on-failure
+RestartSec=10s
+RestartSteps=5
+RestartMaxDelaySec=5min
+# sensor が止まっている間に作った -wal と -shm にも、sensor（wpp-data）が書けるようにする
+UMask=0007
+
+# 権限は何も与えない。待ち受けは loopback だけ
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+ProtectSystem=strict
+# WAL の DB を読むには -shm への書き込みが要る
+ReadWritePaths=/var/lib/wifipulsepeek
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

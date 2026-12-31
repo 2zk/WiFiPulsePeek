@@ -1,0 +1,9 @@
+# 改修版に入れ替えてから 10 分後に wpp-rtw89-confirm.service を動かす。
+# boot-rtw89.sh load が、入れ替えるたびに起動し直す（有効にする必要はない）
+[Unit]
+Description=WiFiPulsePeek: 改修版の rtw89 の確認（入れ替えから 10 分後）
+Documentation=https://github.com/2zk/WiFiPulsePeek/blob/main/drivers/README.md
+
+[Timer]
+OnActiveSec=10min
+AccuracySec=1min

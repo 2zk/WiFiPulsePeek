@@ -1,0 +1,17 @@
+# 起動時に、標準の rtw89 を改修版に入れ替える。手順と戻し方は drivers/README.md
+# 改修版は /opt/wifipulsepeek/rtw89/<カーネルの版>/ にあるときだけ使う。ないとき・失敗したときは標準のまま。
+# wpp-sensor より先に動くが、wpp-sensor はこれを必要としない（標準のドライバでも動く）。
+[Unit]
+Description=WiFiPulsePeek: 改修版の rtw89 に入れ替える
+Documentation=https://github.com/2zk/WiFiPulsePeek/blob/main/drivers/README.md
+After=systemd-udev-trigger.service systemd-modules-load.service
+Before=wpp-sensor.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /opt/wifipulsepeek/rtw89/bin/boot-rtw89.sh load
+TimeoutStartSec=3min
+
+[Install]
+WantedBy=multi-user.target

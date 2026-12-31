@@ -1,0 +1,31 @@
+# wpp-lan-proxy.socket（80 番）で受けた接続を serve（127.0.0.1:8081）へ中継する。docs/operations.md
+[Unit]
+Description=WiFiPulsePeek serve を LAN に出す中継
+Documentation=https://github.com/2zk/WiFiPulsePeek/blob/main/docs/operations.md
+Requires=wpp-lan-proxy.socket
+After=wpp-lan-proxy.socket wpp-serve.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8081
+
+# 権限は何も与えない。受けた接続を loopback へ渡すだけ
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
